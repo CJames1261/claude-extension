@@ -1,7 +1,37 @@
 # claude-extension
 
-VS Code extensions and add-ons for Claude Code. See [Claude extensions](Claude%20extensions/) for what's included and how to install it.
+VS Code extensions and add-ons for Claude Code. See [Claude extensions](Claude%20extensions/) for what's included.
 
 [![Workflow Progress demo](Claude%20extensions/workflow-progress/images/demo-poster.png)](Claude%20extensions/workflow-progress/images/workflow-progress-demo.mp4)
 
 [Watch the Workflow Progress demo](Claude%20extensions/workflow-progress/images/workflow-progress-demo.mp4) (44 seconds, no sound).
+
+## Install Workflow Progress
+
+1. Get a copy of this repo: click **Code → Download ZIP** above and unzip it, or run `git clone https://github.com/CJames1261/claude-extension.git`.
+2. Open PowerShell in the repo's top folder and run:
+
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File ".\Claude extensions\workflow-progress\install.ps1"
+   ```
+
+   On Mac or Linux, copy the files into VS Code's extensions folder instead:
+
+   ```bash
+   dst=~/.vscode/extensions/local.workflow-progress
+   mkdir -p "$dst/images"
+   cp "Claude extensions/workflow-progress/"{extension.js,package.json,README.md} "$dst/"
+   cp "Claude extensions/workflow-progress/images/activity.svg" "$dst/images/"
+   ```
+
+3. In each open VS Code window, open the Command Palette (Ctrl+Shift+P, or Cmd+Shift+P on Mac) and run **Developer: Reload Window**.
+
+The progress icon appears in VS Code's left bar, and workflows show in the status bar as soon as Claude Code starts one.
+
+**Try it without Claude:** with the repo's top folder open in VS Code, run this in VS Code's terminal (needs Node.js). It plays three sample workflows in about a minute, using no tokens and changing nothing in your project:
+
+```powershell
+node ".\Claude extensions\workflow-progress\simulate.js"
+```
+
+Run it again with `--clean` to remove the sample workflows. To update later, get the latest copy of this repo and repeat steps 2 and 3. The optional resume-workflow skill and CLAUDE.md lines are explained in [Claude extensions](Claude%20extensions/README.md#add-the-skill-and-claudemd-lines).

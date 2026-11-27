@@ -19,17 +19,13 @@ The extension shows you when a workflow stopped ("Stopped with a problem" or "No
 
 ## Install
 
-The easiest way is the `.vsix` file on the [Releases](../../releases) page:
-
-1. Download `workflow-progress-<version>.vsix`.
-2. In VS Code, open the Command Palette (Ctrl+Shift+P, or Cmd+Shift+P on Mac) and run **Extensions: Install from VSIX...**.
-3. Pick the downloaded file, then run **Developer: Reload Window**.
-
-On Windows you can also install straight from a copy of this repo:
+From a copy of this repo, in PowerShell in this folder:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File ".\workflow-progress\install.ps1"
 ```
+
+Then run **Developer: Reload Window** in each VS Code window. Steps for Mac and Linux, and a way to try it without Claude, are in the [main README](../README.md#install-workflow-progress).
 
 ## Add the skill and CLAUDE.md lines
 
