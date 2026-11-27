@@ -1,0 +1,145 @@
+{
+  "name": "workflow-progress",
+  "displayName": "Workflow Progress",
+  "description": "Shows what Claude Code is working on in this project, in plain words: one progress bar per job, the step it is on, and a progress panel.",
+  "publisher": "local",
+  "version": "0.6.1",
+  "license": "MIT",
+  "engines": {
+    "vscode": "^1.80.0"
+  },
+  "main": "./extension.js",
+  "activationEvents": [
+    "onStartupFinished",
+    "onView:workflowProgress.sidebar"
+  ],
+  "contributes": {
+    "commands": [
+      {
+        "command": "workflowProgress.pickWorkflow",
+        "title": "Workflow Progress: Pick a Workflow"
+      },
+      {
+        "command": "workflowProgress.showAgents",
+        "title": "Workflow Progress: Open Progress Panel"
+      },
+      {
+        "command": "workflowProgress.showSingleAgents",
+        "title": "Workflow Progress: Show Background Helpers"
+      },
+      {
+        "command": "workflowProgress.setExpected",
+        "title": "Workflow Progress: Set Number of Tasks for a Workflow"
+      },
+      {
+        "command": "workflowProgress.refresh",
+        "title": "Workflow Progress: Refresh Now"
+      }
+    ],
+    "configuration": {
+      "title": "Workflow Progress",
+      "properties": {
+        "workflowProgress.statusBarLayout": {
+          "type": "string",
+          "enum": [
+            "combined",
+            "separate"
+          ],
+          "enumDescriptions": [
+            "One status bar item for all workflows. Click it to pick one.",
+            "One status bar item per workflow, side by side."
+          ],
+          "default": "combined",
+          "description": "How workflows appear in the status bar. The Claude Progress sidebar always lists them top to bottom."
+        },
+        "workflowProgress.scope": {
+          "type": "string",
+          "enum": [
+            "workspace",
+            "all"
+          ],
+          "enumDescriptions": [
+            "Only work Claude does in this window's folder (and its subfolders).",
+            "Work in every project on this computer."
+          ],
+          "default": "workspace",
+          "description": "Which projects this window follows. 'workspace' shows only work Claude does in the folder open in this window."
+        },
+        "workflowProgress.maxWorkflowItems": {
+          "type": "number",
+          "default": 4,
+          "minimum": 1,
+          "description": "With the 'separate' layout: most workflows shown in the status bar at once. The rest are grouped into one '+N more workflows' item."
+        },
+        "workflowProgress.showStageInStatusBar": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show which step each workflow is on next to its progress bar."
+        },
+        "workflowProgress.refreshIntervalSeconds": {
+          "type": "number",
+          "default": 5,
+          "minimum": 2,
+          "description": "How often to check for progress, in seconds."
+        },
+        "workflowProgress.hideAfterMinutes": {
+          "type": "number",
+          "default": 120,
+          "minimum": 0,
+          "description": "Hide a finished workflow after this many minutes without activity. Workflows that are still working always show. 0 keeps the most recent finished one visible."
+        },
+        "workflowProgress.claudeDirectory": {
+          "type": "string",
+          "default": "",
+          "description": "Where Claude Code keeps its data. Leave empty to use the standard location."
+        },
+        "workflowProgress.stalledAfterMinutes": {
+          "type": "number",
+          "default": 30,
+          "minimum": 5,
+          "description": "Mark a task as 'Not responding' when it has not changed for this many minutes, for example after Claude was closed or reached its usage limit."
+        },
+        "workflowProgress.agentBatchWindowMinutes": {
+          "type": "number",
+          "default": 180,
+          "minimum": 10,
+          "description": "Background helpers active within this many minutes count toward the Helpers progress bar."
+        },
+        "workflowProgress.activeWithinMinutes": {
+          "type": "number",
+          "default": 1,
+          "minimum": 0.5,
+          "description": "Show 'Working on it' while a task has written something within this many minutes; after that it shows 'Still working'. Note: reloading the VS Code window restarts Claude Code and stops a running workflow."
+        }
+      }
+    },
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "claudeProgress",
+          "title": "Claude Progress",
+          "icon": "images/activity.svg"
+        }
+      ]
+    },
+    "views": {
+      "claudeProgress": [
+        {
+          "type": "webview",
+          "id": "workflowProgress.sidebar",
+          "name": "Workflows"
+        }
+      ]
+    }
+  },
+  "categories": [
+    "Other"
+  ],
+  "keywords": [
+    "claude",
+    "claude code",
+    "workflow",
+    "progress",
+    "ai"
+  ]
+}

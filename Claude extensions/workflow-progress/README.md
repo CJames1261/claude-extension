@@ -1,0 +1,40 @@
+# Workflow Progress
+
+See what Claude Code is working on in the project open in VS Code, in plain words.
+
+![The Claude Progress sidebar and progress tab with three workflows](images/sidebar-and-progress.png)
+
+_The sidebar and progress tab with three test workflows. The window frame around them is a mock-up of VS Code._
+
+## What you get
+
+* **Claude Progress sidebar:** click the progress icon in VS Code's left bar to see every workflow stacked top to bottom, each with its own progress bar, the step it is on and how many tasks are done. Click one to open its full progress.
+* **Progress tab:** the full view of the workflow you picked: a large progress bar, each step, every task, and a "What do these words mean?" section. "Show everything" puts all workflows on one page.
+* **Status bar (bottom right):** one item for all workflows, for example `3 workflows ▰▰▰▰▰▱▱▱ 67% · 2 working · 1 needs attention`. Click it for a list of workflows to pick from. A workflow is a bigger job Claude splits into many smaller tasks.
+* **Hover** over the status bar item for every workflow's progress at a glance.
+* **Helpers** shows extra AI helpers Claude started on its own, outside a workflow.
+* Each VS Code window only follows the project open in it, so several windows on different projects don't mix. Finished workflows stay for 2 hours.
+
+Names come from the workflow's own description. When none is recorded, the item shows the chat's title and the time the workflow started.
+
+## Install
+
+See the [main README](../README.md#install).
+
+## Settings
+
+Search "Workflow Progress" in VS Code Settings.
+
+| Setting | Default | What it does |
+| --- | --- | --- |
+| `statusBarLayout` | `combined` | `combined` shows one status bar item for all workflows; `separate` shows one item each, side by side. |
+| `maxWorkflowItems` | 4 | With `separate`: most workflows shown in the status bar; the rest are grouped into "+N more workflows". |
+| `showStageInStatusBar` | on | Show which step each workflow is on. |
+| `hideAfterMinutes` | 120 | When a finished workflow disappears. |
+| `stalledAfterMinutes` | 30 | When a task counts as "Not responding". |
+| `scope` | `workspace` | `workspace` follows only this window's project; `all` follows every project. |
+| `claudeDirectory` | empty | Where Claude Code keeps its data, if not the standard place. |
+
+## Privacy
+
+Reads Claude Code's local files only. It never reads or shows what helpers wrote, and makes no network requests. The only file it writes is `~/.claude/workflow-expected.json`, and only when you use "Set Number of Tasks for a Workflow".
