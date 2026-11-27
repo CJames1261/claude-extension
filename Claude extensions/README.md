@@ -15,6 +15,8 @@ Also included, for Claude Code itself:
 
 The extension shows you when a workflow stopped ("Stopped with a problem" or "Not responding"); the skill is what you ask Claude to fix it.
 
+**Demo:** [watch a 44-second click-through of Workflow Progress](workflow-progress/images/workflow-progress-demo.mp4) (MP4, no sound).
+
 ## Install
 
 The easiest way is the `.vsix` file on the [Releases](../../releases) page:

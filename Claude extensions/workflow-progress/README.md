@@ -6,6 +6,12 @@ See what Claude Code is working on in the project open in VS Code, in plain word
 
 _The sidebar and progress tab with three test workflows. The window frame around them is a mock-up of VS Code._
 
+## Demo video
+
+[![Watch the 44-second demo](images/demo-poster.png)](images/workflow-progress-demo.mp4)
+
+[Watch the demo (MP4, 44 seconds, no sound)](images/workflow-progress-demo.mp4): three workflows tracked in the status bar, the Claude Progress sidebar, a workflow's progress tab with its steps and tasks, the status bar hover and picker, a task that stops with a problem, and resuming it with "resume my workflow". Everything shown inside the sidebar, progress tab, status bar, hover and picker is the extension's real output for sample workflow files; the window frame and chat are a mock-up of VS Code.
+
 ## What you get
 
 * **Claude Progress sidebar:** click the progress icon in VS Code's left bar to see every workflow stacked top to bottom, each with its own progress bar, the step it is on and how many tasks are done. Click one to open its full progress.
