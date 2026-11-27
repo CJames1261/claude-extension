@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.6.2
+* Background helpers now show "Done" when they finish. Claude Code doesn't mark a helper as finished in its own files, so the extension reads the result from the chat that started it, for helpers run in the foreground and in the background. Before this, finished helpers showed "Working on it" and then "Not responding".
+* A helper that hit an error shows "Problem" and no longer counts toward the Helpers progress bar.
+* Helper times come from the helper's own log entries, so old helpers whose files were copied or touched later no longer come back as active.
+
 ## 0.6.1
 * When a stopped workflow is resumed after its instructions were edited, the old unfinished attempt of a task no longer shows next to the new one. Tasks that really run side by side under the same name still all show.
 

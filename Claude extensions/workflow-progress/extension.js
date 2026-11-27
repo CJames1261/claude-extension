@@ -587,6 +587,105 @@ function readRuns() {
 }
 
 // ---------------------------------------------------------------- background helpers
+// Claude Code's agent-*.meta.json has no "finished" flag, so whether a helper ended is read from the
+// session transcript that started it (meta.toolUseId):
+//   * a foreground helper's Agent call gets a tool_result whose toolUseResult.status is "completed";
+//   * a background helper's call returns "async_launched" at once, and a <task-notification> with the
+//     same <tool-use-id> and a <status> arrives when it stops.
+// Transcripts can be tens of MB, so each is read once and then only from where the last read stopped.
+
+const endCache = new Map(); // transcript file -> { size, offset, ends: Map(toolUseId -> { state, at }) }
+const END_STATE = { completed: 'done', failed: 'failed', killed: 'failed', error: 'failed', stopped: 'failed' };
+const NOTIFY = /<tool-use-id>(toolu_[A-Za-z0-9_-]+)<\/tool-use-id>[\s\S]*?<status>([a-z_]+)<\/status>/g;
+
+function noteEnd(ends, id, state, at) {
+  const prev = ends.get(id);
+  if (!prev || at >= prev.at) ends.set(id, { state, at });
+}
+
+function scanLine(line, ends) {
+  if (!line.includes('tool_use_id') && !line.includes('task-notification')) return;
+  let e;
+  try {
+    e = JSON.parse(line);
+  } catch {
+    return;
+  }
+  const at = Date.parse(e.timestamp || '') || 0;
+  const content = e.message && Array.isArray(e.message.content) ? e.message.content : [];
+  for (const c of content) {
+    if (!c || c.type !== 'tool_result' || !c.tool_use_id) continue;
+    const status = e.toolUseResult && typeof e.toolUseResult === 'object' ? e.toolUseResult.status : '';
+    if (status === 'async_launched') continue; // a background helper only just started
+    if (status && !END_STATE[status]) continue; // something other than an Agent result
+    noteEnd(ends, c.tool_use_id, c.is_error || END_STATE[status] === 'failed' ? 'failed' : 'done', at);
+  }
+  if (line.includes('task-notification')) {
+    for (const m of line.matchAll(NOTIFY)) if (END_STATE[m[2]]) noteEnd(ends, m[1], END_STATE[m[2]], at);
+  }
+}
+
+function helperEnds(transcript) {
+  let size = 0;
+  try {
+    size = fs.statSync(transcript).size;
+  } catch {
+    return new Map();
+  }
+  let c = endCache.get(transcript);
+  if (!c || size < c.size) c = { size: 0, offset: 0, ends: new Map() }; // new or rewritten file
+  if (size > c.offset) {
+    try {
+      const fd = fs.openSync(transcript, 'r');
+      const buf = Buffer.alloc(size - c.offset);
+      fs.readSync(fd, buf, 0, buf.length, c.offset);
+      fs.closeSync(fd);
+      // Only whole lines: a line still being written is read next time.
+      const end = buf.lastIndexOf(0x0a);
+      if (end >= 0) {
+        for (const line of buf.toString('utf8', 0, end).split('\n')) scanLine(line, c.ends);
+        c.offset += end + 1;
+      }
+    } catch {
+      // keep what was read so far
+    }
+  }
+  c.size = size;
+  endCache.set(transcript, c);
+  return c.ends;
+}
+
+// When a helper's transcript last got a new entry: the newest "timestamp" in its last few KB, or 0 when
+// it has none yet. A file's modified time alone can be newer than its content (copied, synced or
+// touched later), so it is only the fallback.
+const activityCache = new Map(); // file -> { key, at }
+const TIMESTAMP = /"timestamp"\s*:\s*"([^"]+)"/g;
+
+function lastActivity(file) {
+  let st;
+  try {
+    st = fs.statSync(file);
+  } catch {
+    return 0;
+  }
+  const key = `${st.size}:${st.mtimeMs}`;
+  const hit = activityCache.get(file);
+  if (hit && hit.key === key) return hit.at;
+  let at = 0;
+  for (const m of readTail(file, 16384).matchAll(TIMESTAMP)) at = Math.max(at, Date.parse(m[1]) || 0);
+  activityCache.set(file, { key, at });
+  return at;
+}
+
+// How a helper ended, or '' while it has not. A helper that wrote again after its last end notice
+// was sent a new message and is working again.
+function helperEnd(meta, s, last) {
+  if (meta.finished === true) return 'done';
+  if (!meta.toolUseId) return '';
+  const end = helperEnds(path.join(s.projectDir, `${s.session}.jsonl`)).get(meta.toolUseId);
+  if (!end) return '';
+  return !end.at || last <= end.at + 10000 ? end.state : '';
+}
 
 function readSingleAgents() {
   const windowMin = cfg().get('agentBatchWindowMinutes', 180);
@@ -604,10 +703,12 @@ function readSingleAgents() {
       } catch {
         continue;
       }
-      const last = Math.max(mtime(metaFile), mtime(transcript));
-      const finished = meta.finished === true;
-      let state = finished ? 'done' : 'running';
-      if (!finished && (now - last) / 60000 > stallMin) state = 'stalled';
+      const last = lastActivity(transcript) || Math.max(mtime(metaFile), mtime(transcript));
+      const idleMin = (now - last) / 60000;
+      // Quiet longer than both limits: it can't be running or in the current batch, so skip the lookup.
+      if (idleMin > windowMin && idleMin > stallMin) continue;
+      let state = helperEnd(meta, s, last) || 'running';
+      if (state === 'running' && idleMin > stallMin) state = 'stalled';
       agents.push({ label: meta.description || humanize(meta.agentType) || 'Helper', type: meta.agentType || '', state, last });
     }
   }
@@ -615,10 +716,12 @@ function readSingleAgents() {
   const batch = agents.filter((a) => a.state === 'running' || (now - a.last) / 60000 <= windowMin);
   if (batch.length === 0) return null;
   batch.sort((a, b) => b.last - a.last);
-  const done = batch.filter((a) => a.state === 'done').length;
+  // Like workflows: `done` counts every helper that ended, `ok` only those that ended without a problem.
+  const failed = batch.filter((a) => a.state === 'failed').length;
+  const done = batch.filter((a) => a.state === 'done').length + failed;
   const running = batch.filter((a) => a.state === 'running');
   const stalled = batch.filter((a) => a.state === 'stalled');
-  return { agents: batch, done, ok: done, running, stalled, failed: 0, total: batch.length, mtime: batch[0].last };
+  return { agents: batch, done, ok: done - failed, running, stalled, failed, total: batch.length, mtime: batch[0].last };
 }
 
 // ---------------------------------------------------------------- wording
@@ -787,7 +890,7 @@ async function pickWorkflow() {
     target: r.run,
   }));
   if (lastAgents && !shouldHide(lastAgents)) {
-    items.push({ label: `${KIND[kindOf(lastAgents)].icon} Background helpers`, description: `${bar(lastAgents.done, lastAgents.total, 10)} ${lastAgents.done}/${lastAgents.total}`, detail: statusLine(lastAgents), target: 'helpers' });
+    items.push({ label: `${KIND[kindOf(lastAgents)].icon} Background helpers`, description: `${bar(lastAgents.ok, lastAgents.total, 10)} ${lastAgents.ok}/${lastAgents.total}`, detail: statusLine(lastAgents), target: 'helpers' });
   }
   if (items.length === 0) {
     vscode.window.showInformationMessage('Nothing is running in this project right now.');
@@ -808,11 +911,11 @@ function renderAgents(r) {
     agItem.hide();
     return;
   }
-  agItem.text = `${KIND[kindOf(r)].icon} Helpers ${bar(r.done, r.total, 5)} ${r.done}/${r.total}`;
+  agItem.text = `${KIND[kindOf(r)].icon} Helpers ${bar(r.ok, r.total, 5)} ${r.ok}/${r.total}`;
   const t = new vscode.MarkdownString('', true);
   t.appendMarkdown(`**Background helpers**\n\n_Extra AI helpers Claude started on its own, outside a workflow._\n\n`);
   t.appendMarkdown(`${KIND[kindOf(r)].icon} ${md(statusLine(r))}\n\n`);
-  t.appendMarkdown(`${bar(r.done, r.total, 20)}  ${r.done} of ${plural(r.total, 'helper')} done\n\n`);
+  t.appendMarkdown(`${bar(r.ok, r.total, 20)}  ${md(doneText(r, 'helper'))}\n\n`);
   if (r.running.length) t.appendMarkdown(`Working on now: ${md(listNames(r.running, 4))}\n\n`);
   if (r.stalled.length) t.appendMarkdown(`Not responding: ${md(listNames(r.stalled, 4))}\n\n`);
   t.appendMarkdown(`Last update ${md(ago(r.mtime))}\n\nClick to open the progress panel.`);
@@ -891,12 +994,12 @@ function runCard(r) {
 
 function helpersCard(r) {
   const k = kindOf(r);
-  const pct = pctOf(r.done, r.total);
+  const pct = pctOf(r.ok, r.total);
   return `<section class="card k-${k}" id="helpers">
   <div class="top"><h2>Background helpers</h2><span class="pill">${KIND[k].text}</span></div>
   <p class="desc">Extra AI helpers Claude started on its own, outside a workflow.</p>
-  <div class="bar"><div class="fill" style="width:${pct}%"></div><span class="pct">${r.done}/${r.total}</span></div>
-  <p class="meta">${r.done} of ${plural(r.total, 'helper')} done · last update ${html(ago(r.mtime))}</p>
+  <div class="bar"><div class="fill" style="width:${pct}%"></div><span class="pct">${r.ok}/${r.total}</span></div>
+  <p class="meta">${html(doneText(r, 'helper'))} · last update ${html(ago(r.mtime))}</p>
   <ul class="tasks open">${taskRows(r.agents)}</ul>
 </section>`;
 }
@@ -930,7 +1033,7 @@ function runRow(r, isSel) {
 
 function helpersRow(isSel) {
   const r = lastAgents;
-  return rowCard('helpers', 'Background helpers', kindOf(r), r.done, r.total, `${r.done}/${r.total}`, '', `${r.done} of ${plural(r.total, 'helper')} done · ${ago(r.mtime)}`, isSel);
+  return rowCard('helpers', 'Background helpers', kindOf(r), r.ok, r.total, `${r.ok}/${r.total}`, '', `${doneText(r, 'helper')} · ${ago(r.mtime)}`, isSel);
 }
 
 const EMPTY = '<p class="empty">Nothing is running in this project right now. Progress shows up here as soon as Claude starts a workflow or a background helper.</p>';
