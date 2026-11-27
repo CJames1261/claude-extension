@@ -3,7 +3,7 @@
   "displayName": "Workflow Progress",
   "description": "Shows what Claude Code is working on in this project, in plain words: one progress bar per job, the step it is on, and a progress panel.",
   "publisher": "local",
-  "version": "0.6.2",
+  "version": "0.6.3",
   "license": "MIT",
   "engines": {
     "vscode": "^1.80.0"

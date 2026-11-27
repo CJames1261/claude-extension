@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.6.3
+* "Working on it" and "Still working" are always blue. The blue used to come from the theme's progress bar color, which some themes make grey, and "Still working" was grey on purpose. Only "Stopped before finishing" is grey now.
+* New `simulate.js`: plays three sample workflows and three background helpers in about a minute, so you can try the extension without running Claude. See the README.
+
 ## 0.6.2
 * Background helpers now show "Done" when they finish. Claude Code doesn't mark a helper as finished in its own files, so the extension reads the result from the chat that started it, for helpers run in the foreground and in the background. Before this, finished helpers showed "Working on it" and then "Not responding".
 * A helper that hit an error shows "Problem" and no longer counts toward the Helpers progress bar.

@@ -1066,17 +1066,17 @@ ${picker}${detail}
 }
 
 const BASE_CSS = `
-:root { --ok: var(--vscode-testing-iconPassed, #3fb950); --run: var(--vscode-progressBar-background, #0e70c0); --warn: var(--vscode-editorWarning-foreground, #d29922); --bad: var(--vscode-editorError-foreground, #f85149); --track: var(--vscode-editorWidget-border, rgba(128,128,128,.35)); --muted: var(--vscode-descriptionForeground, #888); --sel: var(--vscode-focusBorder, #0078d4); }
+:root { --ok: var(--vscode-testing-iconPassed, #3fb950); --run: #0078d4; --warn: var(--vscode-editorWarning-foreground, #d29922); --bad: var(--vscode-editorError-foreground, #f85149); --track: var(--vscode-editorWidget-border, rgba(128,128,128,.35)); --muted: var(--vscode-descriptionForeground, #888); --sel: var(--vscode-focusBorder, #0078d4); }
 body { font-family: var(--vscode-font-family); font-size: 13px; color: var(--vscode-foreground); margin: 0; }
 h1 { font-size: 18px; margin: 0 0 4px; } .sub { color: var(--muted); margin: 0 0 16px; }
 .card { border: 1px solid var(--track); border-radius: 10px; padding: 14px 16px; margin-bottom: 14px; background: var(--vscode-sideBar-background, transparent); }
 .top { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 h2 { font-size: 15px; margin: 0; } .desc { color: var(--muted); margin: 4px 0 0; }
 .pill { font-size: 11px; font-weight: 600; padding: 3px 10px; border-radius: 999px; white-space: nowrap; color: #fff; background: var(--run); }
-.k-finished .pill { background: var(--ok); } .k-quiet .pill, .k-stopped .pill { background: var(--muted); } .k-stuck .pill { background: var(--warn); } .k-problem .pill { background: var(--bad); }
+.k-finished .pill { background: var(--ok); } .k-stopped .pill { background: var(--muted); } .k-stuck .pill { background: var(--warn); } .k-problem .pill { background: var(--bad); }
 .bar { position: relative; display: block; height: 18px; border-radius: 9px; background: var(--track); overflow: hidden; margin: 12px 0 6px; }
 .fill { display: block; height: 100%; border-radius: 9px; background: var(--run); transition: width .6s ease; }
-.k-finished .fill { background: var(--ok); } .k-problem .fill { background: var(--bad); } .k-stuck .fill { background: var(--warn); } .k-stopped .fill, .k-quiet .fill { background: var(--muted); }
+.k-finished .fill { background: var(--ok); } .k-problem .fill { background: var(--bad); } .k-stuck .fill { background: var(--warn); } .k-stopped .fill { background: var(--muted); }
 .k-working .fill { background-image: linear-gradient(45deg, rgba(255,255,255,.22) 25%, transparent 25%, transparent 50%, rgba(255,255,255,.22) 50%, rgba(255,255,255,.22) 75%, transparent 75%); background-size: 22px 22px; animation: stripes 1s linear infinite; }
 @keyframes stripes { from { background-position: 22px 0; } to { background-position: 0 0; } }
 .pct { position: absolute; right: 8px; top: 0; line-height: 18px; font-size: 11px; font-weight: 600; }
@@ -1100,7 +1100,7 @@ details { margin-top: 10px; } summary { cursor: pointer; color: var(--vscode-tex
 .rtop { display: flex; align-items: center; gap: 8px; } .rn { flex: 1; min-width: 0; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .row .pill { font-size: 10px; padding: 2px 8px; }
 .row .dot { width: 9px; height: 9px; border: none; background: var(--run); }
-.row.k-working .dot { animation: pulse 1.4s ease-in-out infinite; } .row.k-finished .dot { background: var(--ok); } .row.k-problem .dot { background: var(--bad); } .row.k-stuck .dot { background: var(--warn); } .row.k-quiet .dot, .row.k-stopped .dot { background: var(--muted); }
+.row.k-working .dot { animation: pulse 1.4s ease-in-out infinite; } .row.k-finished .dot { background: var(--ok); } .row.k-problem .dot { background: var(--bad); } .row.k-stuck .dot { background: var(--warn); } .row.k-stopped .dot { background: var(--muted); }
 .bar.sm { height: 12px; margin: 8px 0 6px; } .bar.sm .pct { line-height: 12px; font-size: 10px; right: 6px; }
 .rl { display: block; font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } .rl.muted { color: var(--muted); }
 .hint { color: var(--muted); font-size: 12px; margin: 10px 2px 0; }

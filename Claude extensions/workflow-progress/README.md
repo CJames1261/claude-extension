@@ -27,6 +27,18 @@ Names come from the workflow's own description. When none is recorded, the item 
 
 See the [main README](../README.md#install).
 
+## Try it without Claude
+
+`simulate.js` plays three sample workflows (one stops with a problem and is resumed) and three background helpers in about a minute. It doesn't run Claude, uses no tokens and changes nothing in your project: it only writes sample progress files under `~/.claude/projects/<your folder>/workflow-progress-sim/` and adds its task counts to `~/.claude/workflow-expected.json`. It simulates for the folder the terminal is in (or pass a folder), so run it in VS Code's terminal, which starts in the folder VS Code has open (requires Node.js). With the `Claude extensions` folder open:
+
+```powershell
+node .\workflow-progress\simulate.js          # about 1 minute
+node .\workflow-progress\simulate.js --slow   # three times slower
+node .\workflow-progress\simulate.js --clean  # remove everything it wrote
+```
+
+With the repository's top folder open, use `".\Claude extensions\workflow-progress\simulate.js"` as the path instead.
+
 ## Settings
 
 Search "Workflow Progress" in VS Code Settings.
