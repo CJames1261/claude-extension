@@ -11,7 +11,7 @@ A workflow is a big job split into many smaller tasks run by helpers. When one s
 
 - If the user named a run (an id like `wf_...` or the job's name), use that one.
 - Otherwise look at workflows started in this conversation. If there are none, look in Claude Code's data folder (`CLAUDE_CONFIG_DIR`, or `~/.claude`) under `projects/<this project>/*/subagents/workflows/<run id>/journal.jsonl`, and pick the most recently changed journal whose tasks are not all finished.
-- In `journal.jsonl`, each `started` line is a task, and a `result` or `failed` line with the same `agentId` means it ended. A task with only a `started` line never finished.
+- In `journal.jsonl`, each `started` line is a task. Only a `result` line with the same `agentId` means it finished. A `failed` line means it ended without finishing, and a task with only a `started` line was cut off.
 - If more than one run could be the one, ask the user which, naming each by its job and how far it got.
 
 Tell the user in one short line which workflow you found and how far it got, for example: "Found 'Review changes': 6 of 10 tasks done, stopped during step 2 (Double-check)."
@@ -33,9 +33,13 @@ If the run is still active in this session, stop it first (it must be stopped be
 ## 4. Check before running
 
 - Do not run any task that already finished. A cut-off task is replaced by its new attempt, never run twice in parallel.
-- If tasks failed because of the usage limit, they need no changes; just run them again.
-- If a task failed because of an error in its instructions, fix only that task.
+- Look at each finished result before keeping it. If it is empty, or says the helper could not do the task (for example "I couldn't find…", "no access to…", "usage limit reached"), treat it like a task that could not be done, below.
+- For each task that did not finish, find out why (the `failed` line's error, or the end of its `agent-<agentId>.jsonl`), then:
+  - **Bad luck** (usage limit, closed window, crash, cut off): run it again unchanged.
+  - **A mistake in its instructions:** fix only that task, then run it.
+  - **It could not be done** (a missing file, no access, something that doesn't exist, or an impossible ask): do not run it again. Tell the user in plain words what it could not do and why, and ask whether to change the task, skip it, or leave it for them.
+- Retry a task at most once. If it fails again, stop and tell the user instead of trying a third time.
 
 ## 5. Report back
 
-When the run ends, tell the user in plain words: how many tasks were kept from before, how many ran now, and whether anything still failed. Avoid run ids unless the user asks for them.
+When the run ends, tell the user in plain words: how many tasks were kept from before, how many ran now, which tasks could not be done and why, and whether anything still failed. Avoid run ids unless the user asks for them.

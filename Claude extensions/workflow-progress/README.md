@@ -23,6 +23,10 @@ _The sidebar and progress tab with three test workflows. The window frame around
 
 Names come from the workflow's own description. When none is recorded, the item shows the chat's title and the time the workflow started.
 
+## What "Done" means
+
+A task shows as done when its helper handed back an answer. That means it finished trying, not that it succeeded: a helper that reports "I couldn't do this" still counts as done here, and the extension never checks whether an answer is right. "Stopped with a problem" means the task ended with an error before handing anything back. When you resume a workflow, the resume-workflow skill reads the answers. It reruns tasks that were only cut off, and it asks you about tasks that could not be done instead of retrying them.
+
 ## Install
 
 See the [main README](../README.md#install).

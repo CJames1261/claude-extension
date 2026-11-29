@@ -46,7 +46,7 @@ To use them in one project only, copy the skill folder into that project's `.cla
 
 * **Workflow Progress extension: no tokens.** It runs inside VS Code and only reads files Claude Code already writes to your computer. It never calls Claude or any other AI and makes no network requests, so it does not count against your usage.
 * **CLAUDE.md lines: about 170 tokens per Claude Code session**, because Claude reads CLAUDE.md at the start of every session.
-* **resume-workflow skill: about 70 tokens per session** while unused, since Claude only sees its one-line description. About 900 tokens more when you use it to resume a workflow.
+* **resume-workflow skill: about 70 tokens per session** while unused, since Claude only sees its one-line description. About 1,100 tokens more when you use it to resume a workflow.
 
 These figures are estimates based on the size of the files. The skill and CLAUDE.md lines are optional: install only the extension if you want to keep usage at zero. Resuming usually saves tokens overall, because finished tasks are not redone.
 
