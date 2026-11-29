@@ -421,6 +421,64 @@ function allJournals() {
   return [...byRun.values()];
 }
 
+// ---------------------------------------------------------------- why a task had a problem
+
+// The first sentence of a message, short enough for a tooltip.
+function firstSentence(text) {
+  const s = String(text).replace(/\s+/g, ' ').trim();
+  const m = s.match(/^.{12,}?[.!?](?=\s|$)/);
+  const one = m ? m[0] : s;
+  return one.length > 180 ? `${one.slice(0, 177).trimEnd()}…` : one;
+}
+
+const LIMIT = /usage limit|rate limit|limit reached|out of (extra )?usage/i;
+
+// A task that errored ("failed" in the journal): the error Claude Code saved, in plain words.
+function failReason(e) {
+  const raw = [e.error, e.message, e.reason].map((v) => (v && typeof v === 'object' ? v.message : v)).find((v) => typeof v === 'string' && v.trim());
+  if (raw && LIMIT.test(raw)) return 'Claude hit its usage limit before this task finished.';
+  return raw ? firstSentence(raw) : 'It stopped with an error before handing back an answer.';
+}
+
+// Answers that start like this mean the helper tried and could not do the task. Only the start
+// counts: a normal answer often says "I could not confirm X" somewhere in the middle.
+const COULD_NOT = new RegExp(
+  '^(?:sorry[,.!]?\\s*|unfortunately,?\\s*)?(?:' +
+    "i\\s+(?:couldn['’]?t|could not|can['’]?t|cannot|was(?:n['’]?t| not) able|wasn['’]?t able|am (?:not |un)able|was unable|do(?:n['’]?t| not) have (?:access|permission)|have no access|failed to)" +
+    '|unable to|could not|couldn[\'’]?t|cannot (?:access|find|open|read|complete)|no access to|access denied|permission denied|(?:error|failed|failure)\\s*:)',
+  'i',
+);
+// "I couldn't find any bugs" is good news, not a task that could not be done.
+const FOUND_NOTHING = /^(?:i\s+)?(?:couldn['’]?t|could not|cannot|can['’]?t|did not|didn['’]?t)\s+(?:find|spot|see|detect)\s+(?:any|no)\s+(?:\w+\s+){0,2}(?:bugs?|issues?|problems?|errors?|regressions?|vulnerabilit\w*|mistakes?|typos?|differences?|changes?)\b/i;
+const BAD_STATUS = /^(failed|failure|error|errored|blocked|incomplete|unable|cannot_complete|could_not_complete|not_done|aborted)$/i;
+
+// A task that handed back an answer: why it could not do the task, or '' when nothing says so.
+function couldNot(result) {
+  if (result === undefined || result === null) return 'It handed back an empty answer.';
+  if (typeof result === 'string') {
+    const s = result.trim();
+    if (!s) return 'It handed back an empty answer.';
+    if (s.length < 400 && LIMIT.test(s)) return 'Claude hit its usage limit before this task finished.';
+    return COULD_NOT.test(s) && !FOUND_NOTHING.test(s) ? firstSentence(s) : '';
+  }
+  if (typeof result !== 'object') return '';
+  if (Array.isArray(result) ? false : Object.keys(result).length === 0) return 'It handed back an empty answer.';
+  if (Array.isArray(result)) return '';
+  // Only fields that describe the task itself, never the findings inside it.
+  const text = (v) => (typeof v === 'string' && v.trim() ? v : '');
+  const said = text(result.reason) || text(result.message) || text(result.summary) || text(result.notes) || text(result.explanation);
+  const err = result.error && typeof result.error === 'object' ? text(result.error.message) : text(result.error);
+  if (err) return LIMIT.test(err) ? 'Claude hit its usage limit before this task finished.' : firstSentence(err);
+  const status = [result.status, result.state, result.outcome].find((v) => typeof v === 'string');
+  if ((status && BAD_STATUS.test(status.trim())) || result.success === false || result.ok === false || result.completed === false) {
+    return said ? firstSentence(said) : `It reported that it could not finish${status ? ` (${status})` : ''}.`;
+  }
+  for (const v of [result.summary, result.message, result.result, result.answer]) {
+    if (typeof v === 'string' && COULD_NOT.test(v.trim()) && !FOUND_NOTHING.test(v.trim())) return firstSentence(v);
+  }
+  return '';
+}
+
 const journalCache = new Map(); // file -> { mtime, agents, name, started }
 
 function parseJournal(j) {
@@ -454,7 +512,12 @@ function parseJournal(j) {
     }
     if (e.type === 'result' || e.type === 'failed') {
       const entry = byKey.get(keyOf.get(e.agentId) || e.key || e.agentId);
-      if (entry && entry.agentId === e.agentId) entry.state = e.type === 'result' ? 'done' : 'failed';
+      if (entry && entry.agentId === e.agentId) {
+        // A helper that answered "I couldn't…" handed back a result, but the task was not done.
+        const why = e.type === 'failed' ? failReason(e) : couldNot(e.result);
+        entry.state = why ? 'failed' : 'done';
+        entry.why = why;
+      }
     }
   }
   if (!started) {
@@ -574,16 +637,79 @@ function readRunFrom(j) {
   };
 }
 
-// All workflows worth showing in this window: running ones first, then the rest by last activity.
-// Workflows idle past hideAfterMinutes drop off; with 0, only the newest finished one stays.
+// ---------------------------------------------------------------- what the user has dealt with
+// "Mark as checked" and "Dismiss" are saved in ~/.claude/workflow-progress-state.json as
+// { checked: { runId: when }, dismissed: { runId: when } }. A click only counts for the workflow as
+// it was then: if the workflow does anything new afterwards (for example it is resumed), it shows again.
+
+function stateFile() {
+  return path.join(claudeDir(), 'workflow-progress-state.json');
+}
+
+function readState() {
+  try {
+    const s = JSON.parse(fs.readFileSync(stateFile(), 'utf8').replace(/^﻿/, ''));
+    return { checked: s.checked || {}, dismissed: s.dismissed || {} };
+  } catch {
+    return { checked: {}, dismissed: {} };
+  }
+}
+
+function writeState(st) {
+  const old = Date.now() - 60 * 86400000; // forget clicks older than 60 days
+  for (const map of [st.checked, st.dismissed]) for (const k of Object.keys(map)) if (!(map[k] > old)) delete map[k];
+  fs.writeFileSync(stateFile(), JSON.stringify(st, null, 2) + '\n');
+}
+
+function marked(map, r) {
+  return typeof map[r.run] === 'number' && map[r.run] >= r.mtime;
+}
+
+function idleMin(r) {
+  return (Date.now() - r.mtime) / 60000;
+}
+
+// Which sidebar group a workflow belongs in: 'help', 'running', 'finished', 'checked', or '' when dismissed.
+function groupOf(r, st) {
+  if (marked(st.dismissed, r)) return '';
+  if (r.running.length > 0) return 'running';
+  if (kindOf(r) === 'finished') return marked(st.checked, r) ? 'checked' : 'finished';
+  return 'help';
+}
+
+// Workflows that need you, or that you haven't checked, stay for keepDays; checked ones for hideAfterMinutes.
+function expired(r, g) {
+  if (g === 'running') return false;
+  if (g === 'checked') return idleMin(r) > cfg().get('hideAfterMinutes', 120);
+  const days = cfg().get('keepDays', 7);
+  return days > 0 && idleMin(r) > days * 1440;
+}
+
+// Every workflow for the sidebar in this window: running ones first, then the rest by last activity.
 function readRuns() {
-  const hideAfter = cfg().get('hideAfterMinutes', 120);
-  const runs = allJournals().map(readRunFrom);
+  const st = readState();
+  const runs = allJournals()
+    .map(readRunFrom)
+    .filter((r) => {
+      r.group = groupOf(r, st);
+      return r.group && !expired(r, r.group);
+    });
   runs.sort((a, b) => (b.running.length > 0) - (a.running.length > 0) || b.mtime - a.mtime);
-  if (hideAfter > 0) return runs.filter((r) => !shouldHide(r));
+  return runs;
+}
+
+// The status bar only shows what is happening now: running workflows, and ones that stopped within
+// hideAfterMinutes (with 0, only the newest one that stopped). Older ones wait in the sidebar.
+function statusRuns(runs) {
+  const hideAfter = cfg().get('hideAfterMinutes', 120);
+  if (hideAfter > 0) return runs.filter((r) => r.running.length > 0 || idleMin(r) <= hideAfter);
   const active = runs.filter((r) => r.running.length > 0);
   const newestIdle = runs.find((r) => r.running.length === 0);
   return newestIdle ? [...active, newestIdle] : active;
+}
+
+function waitingCount() {
+  return lastRuns.filter((r) => r.group === 'help' || r.group === 'finished').length;
 }
 
 // ---------------------------------------------------------------- background helpers
@@ -753,7 +879,7 @@ function statusLine(r) {
   const stallMin = cfg().get('stalledAfterMinutes', 30);
   if (k === 'quiet') return `Still working: no new output for ${duration(r.mtime)}, probably running something long`;
   if (k === 'stuck') return `Not responding: ${plural(r.stalled.length, 'task')} with no updates for over ${stallMin} min`;
-  if (k === 'problem') return `Stopped with a problem: ${plural(r.failed, 'task')} could not finish`;
+  if (k === 'problem') return `Stopped with a problem: ${plural(r.failed, 'task')} could not be done`;
   return KIND[k].text;
 }
 
@@ -771,6 +897,12 @@ const TASK_WORD = { running: 'Working', done: 'Done', failed: 'Problem', stalled
 function doneText(r, noun) {
   const base = `${r.ok} of ${plural(r.total, noun)} done`;
   return r.failed ? `${base}, ${r.failed} had a problem` : base;
+}
+
+const RESUME_TIP = 'Ask Claude to resume the workflow: it reruns tasks that were cut off and asks you what to do about ones it could not do.';
+
+function problems(r) {
+  return r.agents.filter((a) => a.state === 'failed');
 }
 
 function listNames(items, max) {
@@ -797,7 +929,12 @@ function runTooltip(r, count) {
   }
   if (r.running.length) t.appendMarkdown(`Working on now: ${md(listNames(r.running, 4))}\n\n`);
   if (r.stalled.length) t.appendMarkdown(`Not responding: ${md(listNames(r.stalled, 4))}\n\n`);
-  if (r.failed) t.appendMarkdown(`If Claude hit its usage limit, ask Claude to resume the workflow to continue.\n\n`);
+  if (r.failed) {
+    const ps = problems(r);
+    for (const a of ps.slice(0, 4)) t.appendMarkdown(`$(error) **${md(taskName(a.label))}:** ${md(a.why || 'It stopped before finishing.')}\n\n`);
+    if (ps.length > 4) t.appendMarkdown(`and ${ps.length - 4} more with a problem\n\n`);
+    t.appendMarkdown(`${md(RESUME_TIP)}\n\n`);
+  }
   t.appendMarkdown(`Started ${md(clock(r.started))} · last update ${md(ago(r.mtime))}`);
   if (count > 1) t.appendMarkdown(` · ${count} workflows in this window`);
   t.appendMarkdown(`\n\nClick to open the progress panel.`);
@@ -926,7 +1063,7 @@ function renderAgents(r) {
 function refresh() {
   try {
     lastRuns = readRuns();
-    renderWorkflows(lastRuns);
+    renderWorkflows(statusRuns(lastRuns));
   } catch (err) {
     const item = wfItem(0);
     item.text = '$(warning) Workflow progress: could not read';
@@ -955,7 +1092,10 @@ const GLOSSARY = [
   ['Background helper', 'An extra AI helper Claude started on its own to look something up or do a side job, outside a workflow.'],
   ['Still working', 'Claude is busy but has not written anything new for a minute or more. Long commands, such as installs or tests, often look like this.'],
   ['Not responding', 'A task has not changed for a long time. Claude may have been closed, or the usage limit was reached.'],
-  ['Stopped with a problem', 'A task could not finish. If you hit the usage limit, ask Claude to resume the workflow once it resets.'],
+  ['Done', 'The task\'s helper finished and handed back its answer. Whether the answer is right is still yours to check.'],
+  ['Needs your help', 'Workflows that stopped before they were done. Resume copies a message for you to paste into Claude Code, and Claude picks up where it left off, keeping the finished tasks. Dismiss hides one you no longer need.'],
+  ['Finished: check the results', 'Claude says these are done. Look at what changed, then click Mark as checked. Until you do, they stay here (for up to 7 days).'],
+  ['Stopped with a problem', 'A task could not be done: it hit an error or the usage limit, or its helper said it could not do it. The reason is shown next to the task. ' + RESUME_TIP],
 ];
 
 let selected = null; // run id, 'helpers' or 'all': what the Claude Progress tab shows
@@ -967,8 +1107,23 @@ function newNonce() {
 
 function taskRows(agents) {
   return agents
-    .map((a) => `<li class="t ${a.state}"><span class="dot"></span><span class="tn">${html(taskName(a.label))}</span><span class="tw">${TASK_WORD[a.state]}</span></li>`)
+    .map((a) => {
+      const why = a.state === 'failed' && a.why ? `<span class="twhy">${html(a.why)}</span>` : '';
+      return `<li class="t ${a.state}"><span class="dot"></span><span class="tn">${html(taskName(a.label))}${why}</span><span class="tw">${TASK_WORD[a.state]}</span></li>`;
+    })
     .join('');
+}
+
+// The tasks that had a problem and why, shown on the card so they are not hidden in the task list.
+function problemNote(r) {
+  const ps = problems(r);
+  if (!ps.length) return '';
+  const items = ps
+    .slice(0, 6)
+    .map((a) => `<li><b>${html(taskName(a.label))}:</b> ${html(a.why || 'It stopped before finishing.')}</li>`)
+    .join('');
+  const more = ps.length > 6 ? `<li>and ${ps.length - 6} more</li>` : '';
+  return `<div class="note bad"><p>${html(plural(ps.length, 'task'))} could not be done:</p><ul class="why">${items}${more}</ul><p>${html(RESUME_TIP)}</p></div>`;
 }
 
 function runCard(r) {
@@ -986,7 +1141,9 @@ function runCard(r) {
   ${r.description ? `<p class="desc">${html(r.description)}</p>` : ''}
   <div class="bar" role="progressbar" aria-valuenow="${pct}" aria-valuemin="0" aria-valuemax="100"><div class="fill" style="width:${pct}%"></div><span class="pct">${pct}%</span></div>
   <p class="meta">${html(doneText(r, 'task'))}${r.current ? ` · ${html(stepText(r, false))}` : ''} · started ${html(clock(r.started))} · last update ${html(ago(r.mtime))}</p>
-  ${k === 'quiet' || k === 'stuck' || k === 'problem' ? `<p class="note">${html(statusLine(r))}${k === 'problem' ? '. If Claude hit its usage limit, ask Claude to resume the workflow once it resets.' : '.'}</p>` : ''}
+  ${k === 'quiet' || k === 'stuck' ? `<p class="note">${html(statusLine(r))}.</p>` : ''}
+  ${problemNote(r)}
+  ${actions(r) ? `<div class="acts">${actions(r)}</div>` : ''}
   ${steps ? `<ol class="steps">${steps}</ol>` : ''}
   <details><summary>Show all ${plural(r.agents.length, 'task')}</summary><ul class="tasks">${taskRows(r.agents)}</ul></details>
 </section>`;
@@ -1027,8 +1184,27 @@ function rowCard(target, name, k, ok, total, pctLabel, line1, line2, isSel) {
 </button>`;
 }
 
+function actButton(act, run, label, primary, tip) {
+  return `<button class="act${primary ? ' primary' : ''}" data-act="${act}" data-run="${html(run)}" title="${html(tip)}">${label}</button>`;
+}
+
+// The buttons for a workflow, by group.
+function actions(r) {
+  if (r.group === 'help') {
+    return (
+      actButton('resume', r.run, 'Resume', true, 'Copies a message to paste into Claude Code, so Claude picks up where this workflow left off') +
+      actButton('dismiss', r.run, 'Dismiss', false, 'Hide this workflow if you no longer need it')
+    );
+  }
+  if (r.group === 'finished') return actButton('check', r.run, 'Mark as checked', true, 'You looked at the results and they are fine');
+  if (r.group === 'checked') return actButton('uncheck', r.run, 'Undo', false, 'Move it back to "Finished: check the results"');
+  return '';
+}
+
 function runRow(r, isSel) {
-  return rowCard(r.run, r.label, kindOf(r), r.ok, r.total, `${pctOf(r.ok, r.total)}%`, r.current ? stepText(r, false) : '', `${doneText(r, 'task')} · ${ago(r.mtime)}`, isSel);
+  const row = rowCard(r.run, r.label, kindOf(r), r.ok, r.total, `${pctOf(r.ok, r.total)}%`, r.current ? stepText(r, false) : '', `${doneText(r, 'task')} · ${ago(r.mtime)}`, isSel);
+  const acts = actions(r);
+  return `<div class="rowbox">${row}${acts ? `<div class="acts">${acts}</div>` : ''}</div>`;
 }
 
 function helpersRow(isSel) {
@@ -1038,11 +1214,35 @@ function helpersRow(isSel) {
 
 const EMPTY = '<p class="empty">Nothing is running in this project right now. Progress shows up here as soon as Claude starts a workflow or a background helper.</p>';
 
+const GROUPS = [
+  ['help', 'Needs your help', 'These stopped before they were done. Resume picks up where they left off and keeps the finished tasks.'],
+  ['running', 'Working now', ''],
+  ['finished', 'Finished: check the results', 'Claude says these are done. Look at what changed, then mark them as checked.'],
+  ['checked', 'Checked', ''],
+];
+
+// Workflows sorted into groups, with the background helpers in the group that fits them.
+function board(sel) {
+  const by = { help: [], running: [], finished: [], checked: [] };
+  for (const r of lastRuns) by[r.group].push(runRow(r, r.run === sel));
+  if (helpersVisible()) {
+    const k = kindOf(lastAgents);
+    by[lastAgents.running.length ? 'running' : k === 'problem' || k === 'stuck' ? 'help' : 'finished'].push(helpersRow(sel === 'helpers'));
+  }
+  return GROUPS.filter(([g]) => by[g].length)
+    .map(([g, title, hint]) => {
+      const list = `<div class="list">${by[g].join('')}</div>`;
+      if (g === 'checked') return `<section class="grp g-checked" id="grp-checked"><details><summary class="gh">${title} <span class="gc">${by[g].length}</span></summary>${list}</details></section>`;
+      return `<div class="grp g-${g}"><h3 class="gh">${title} <span class="gc">${by[g].length}</span></h3>${hint ? `<p class="ghint">${hint}</p>` : ''}${list}</div>`;
+    })
+    .join('');
+}
+
 function sidebarBody() {
   const sel = panel ? currentSelection() : null;
-  const rows = lastRuns.map((r) => runRow(r, r.run === sel)).join('') + (helpersVisible() ? helpersRow(sel === 'helpers') : '');
+  const groups = board(sel);
   const all = lastRuns.length + (helpersVisible() ? 1 : 0) > 1 ? ' <button class="link" data-target="all">Show everything</button>' : '';
-  return rows ? `<div class="list">${rows}</div><p class="hint">Click a workflow to see its full progress.${all}</p>` : EMPTY;
+  return groups ? `${groups}<p class="hint">Click a workflow to see its full progress.${all}</p>` : EMPTY;
 }
 
 function panelBody() {
@@ -1056,8 +1256,7 @@ function panelBody() {
   let picker = '';
   // The list of workflows appears here only when the sidebar is not already showing it.
   if (count > 1 && !(sidebarView && sidebarView.visible)) {
-    const rows = lastRuns.map((r) => runRow(r, r.run === sel)).join('') + (helpersVisible() ? helpersRow(sel === 'helpers') : '');
-    picker = `<div class="pick"><div class="ph"><span>${count} things running · pick one to see it below</span><button class="link" data-target="all">${sel === 'all' ? 'Showing everything' : 'Show everything'}</button></div><div class="list">${rows}</div></div>`;
+    picker = `<div class="pick"><div class="ph"><span>Pick one to see it below</span><button class="link" data-target="all">${sel === 'all' ? 'Showing everything' : 'Show everything'}</button></div>${board(sel)}</div>`;
   }
   const glossary = GLOSSARY.map(([w, d]) => `<dt>${w}</dt><dd>${d}</dd>`).join('');
   return `<header><h1>What Claude is working on</h1><p class="sub">Project: ${html(scopeLabel())} · updates on its own every few seconds</p></header>
@@ -1081,6 +1280,8 @@ h2 { font-size: 15px; margin: 0; } .desc { color: var(--muted); margin: 4px 0 0;
 @keyframes stripes { from { background-position: 22px 0; } to { background-position: 0 0; } }
 .pct { position: absolute; right: 8px; top: 0; line-height: 18px; font-size: 11px; font-weight: 600; }
 .meta { color: var(--muted); margin: 0 0 8px; } .note { margin: 6px 0 10px; padding: 8px 10px; border-radius: 6px; background: var(--vscode-inputValidation-warningBackground, rgba(210,153,34,.15)); }
+.note.bad { background: var(--vscode-inputValidation-errorBackground, rgba(229,83,75,.15)); } .note p { margin: 0; } .note .why { margin: 4px 0 6px; padding-left: 18px; } .note .why li { margin: 2px 0; }
+.twhy { display: block; color: var(--muted); font-size: 12px; margin-top: 1px; white-space: normal; } li.t.failed { align-items: flex-start; } li.t.failed .dot { margin-top: 4px; }
 ol.steps, ul.tasks { list-style: none; padding: 0; margin: 8px 0 0; }
 li.s, li.t { display: flex; align-items: center; gap: 10px; padding: 4px 0; }
 .dot { width: 10px; height: 10px; border-radius: 50%; flex: none; border: 2px solid var(--track); box-sizing: border-box; }
@@ -1105,6 +1306,14 @@ details { margin-top: 10px; } summary { cursor: pointer; color: var(--vscode-tex
 .rl { display: block; font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } .rl.muted { color: var(--muted); }
 .hint { color: var(--muted); font-size: 12px; margin: 10px 2px 0; }
 .pick { margin-bottom: 16px; } .ph { display: flex; justify-content: space-between; align-items: center; color: var(--muted); font-size: 12px; margin-bottom: 8px; }
+.grp { margin-bottom: 14px; } .gh { font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); margin: 4px 2px 4px; }
+.gc { display: inline-block; min-width: 16px; padding: 0 5px; border-radius: 8px; background: var(--track); color: var(--vscode-foreground); text-align: center; font-size: 10px; margin-left: 4px; }
+.g-help .gh { color: var(--bad); } .g-finished .gh { color: var(--ok); } .g-running .gh { color: var(--run); }
+.ghint { color: var(--muted); font-size: 12px; margin: 0 2px 8px; } .g-checked details { margin-top: 0; } .g-checked .row { opacity: .75; }
+.acts { display: flex; flex-wrap: wrap; gap: 6px; margin: 6px 0 2px; }
+.act { font: inherit; font-size: 12px; padding: 3px 12px; border-radius: 4px; cursor: pointer; border: 1px solid var(--track); background: var(--vscode-button-secondaryBackground, transparent); color: var(--vscode-button-secondaryForeground, var(--vscode-foreground)); }
+.act.primary { background: var(--vscode-button-background, #0078d4); color: var(--vscode-button-foreground, #fff); border-color: transparent; }
+.act:hover { filter: brightness(1.1); } .act:focus-visible { outline: 2px solid var(--sel); outline-offset: 1px; }
 .link { background: none; border: none; padding: 0; font: inherit; color: var(--vscode-textLink-foreground); cursor: pointer; }
 @media (prefers-reduced-motion: reduce) { .k-working .fill, .dot { animation: none !important; } .fill { transition: none; } }
 `;
@@ -1130,6 +1339,11 @@ window.addEventListener('message', (e) => {
   }
 });
 root.addEventListener('click', (e) => {
+  const act = e.target.closest('[data-act]');
+  if (act) {
+    vscode.postMessage({ act: act.getAttribute('data-act'), run: act.getAttribute('data-run') });
+    return;
+  }
   const el = e.target.closest('[data-target]');
   if (el) vscode.postMessage({ ${kind}: el.getAttribute('data-target') });
 });
@@ -1139,7 +1353,47 @@ vscode.postMessage({ ready: true });
 
 function updateViews() {
   if (panel) panel.webview.postMessage({ html: panelBody() });
-  if (sidebarView) sidebarView.webview.postMessage({ html: sidebarBody() });
+  if (sidebarView) {
+    sidebarView.webview.postMessage({ html: sidebarBody() });
+    // A number on the sidebar icon, so workflows waiting on you are noticed even when the status bar is quiet.
+    const n = waitingCount();
+    try {
+      sidebarView.badge = n ? { value: n, tooltip: `${plural(n, 'workflow')} waiting on you` } : undefined;
+    } catch {
+      // older VS Code without view badges
+    }
+  }
+}
+
+// The buttons on a workflow: Resume, Dismiss, Mark as checked and Undo.
+async function doAct(act, run) {
+  const r = lastRuns.find((x) => x.run === run);
+  const name = r ? r.label : 'this workflow';
+  if (act === 'resume') {
+    const prompt = `Resume my workflow "${name}" (run ${run}). Keep the tasks that already finished.`;
+    await vscode.env.clipboard.writeText(prompt);
+    vscode.window.showInformationMessage(
+      `Copied a message for Claude. Paste it into Claude Code's chat (the one that started this workflow, if it is still open) and press Enter.`,
+    );
+    return;
+  }
+  const change = (fn) => {
+    const st = readState();
+    fn(st);
+    try {
+      writeState(st);
+    } catch (err) {
+      vscode.window.showErrorMessage(`Workflow Progress could not save that: ${err && err.message ? err.message : err}`);
+    }
+    refresh();
+  };
+  if (act === 'check') change((st) => (st.checked[run] = Date.now()));
+  if (act === 'uncheck') change((st) => delete st.checked[run]);
+  if (act === 'dismiss') {
+    change((st) => (st.dismissed[run] = Date.now()));
+    const pick = await vscode.window.showInformationMessage(`Hid "${name}".`, 'Undo');
+    if (pick === 'Undo') change((st) => delete st.dismissed[run]);
+  }
 }
 
 function openPanel(target) {
@@ -1151,6 +1405,7 @@ function openPanel(target) {
     panel = vscode.window.createWebviewPanel('workflowProgress', 'Claude Progress', { viewColumn: vscode.ViewColumn.Beside, preserveFocus: true }, { enableScripts: true, retainContextWhenHidden: true });
     panel.webview.html = shellHtml(newNonce(), 'body { padding: 16px 20px 32px; max-width: 760px; background: var(--vscode-editor-background); }', 'select');
     panel.webview.onDidReceiveMessage((m) => {
+      if (m && m.act) return doAct(m.act, m.run);
       if (m && m.select) selected = m.select;
       updateViews();
     });
@@ -1170,7 +1425,8 @@ const sidebarProvider = {
     view.webview.options = { enableScripts: true };
     view.webview.html = shellHtml(newNonce(), 'body { padding: 8px 10px 16px; }', 'open');
     view.webview.onDidReceiveMessage((m) => {
-      if (m && m.open) openPanel(m.open);
+      if (m && m.act) doAct(m.act, m.run);
+      else if (m && m.open) openPanel(m.open);
       else updateViews();
     });
     view.onDidChangeVisibility(() => view.visible && updateViews());

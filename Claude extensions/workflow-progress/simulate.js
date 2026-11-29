@@ -5,6 +5,7 @@
 // It writes the same kind of files Claude Code writes, under
 //   ~/.claude/projects/<this folder>/workflow-progress-sim/   (plus workflow-progress-sim.jsonl)
 // and adds its run ids to ~/.claude/workflow-expected.json. Nothing in your project folder changes.
+// --clean also forgets any Mark as checked or Dismiss clicks on the sample workflows.
 //
 // Usage (in VS Code's terminal, which starts in the folder VS Code has open):
 //   node simulate.js            play it (about 1 minute) for the current folder
@@ -25,6 +26,7 @@ const claude = process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude
 const projects = path.join(claude, 'projects');
 const SESSION = 'workflow-progress-sim';
 const expectedFile = path.join(claude, 'workflow-expected.json');
+const stateFile = path.join(claude, 'workflow-progress-state.json');
 const RUNS = ['wf_sim_review', 'wf_sim_tests', 'wf_sim_docs'];
 
 // ---------------------------------------------------------------- the sample jobs (times in seconds)
@@ -53,7 +55,8 @@ const WORKFLOWS = [
   {
     id: 'wf_sim_docs', name: 'update-sample-docs', description: 'Sample: updates the README and setup guide.',
     phases: ['Draft', 'Proofread'],
-    tasks: [['draft:README.md', 'Draft', 2, 10], ['draft:docs/setup.md', 'Draft', 2, 14], ['proofread:both files', 'Proofread', 14, 24]],
+    // The setup guide's helper finishes but says it couldn't do the job, so it shows as a problem with its reason.
+    tasks: [['draft:README.md', 'Draft', 2, 10], ['draft:docs/setup.md', 'Draft', 2, 14, { answer: "I couldn't find docs/setup.md in this project, so I didn't change it. Create the file or tell me where the setup guide lives." }], ['proofread:README.md', 'Proofread', 14, 24]],
   },
 ];
 const HELPERS = [
@@ -115,6 +118,14 @@ function clean(quiet) {
     RUNS.forEach((r) => delete map[r]);
     writeExpected(map);
   }
+  try {
+    const st = JSON.parse(fs.readFileSync(stateFile, 'utf8').replace(/^﻿/, ''));
+    let changed = false;
+    for (const m of [st.checked || {}, st.dismissed || {}]) for (const r of RUNS) if (r in m) changed = delete m[r];
+    if (changed) fs.writeFileSync(stateFile, JSON.stringify(st, null, 2) + '\n');
+  } catch {
+    // no saved clicks
+  }
   if (!quiet) console.log(removed ? 'Removed the simulated workflows.' : 'Nothing to remove.');
 }
 
@@ -150,7 +161,7 @@ for (const w of WORKFLOWS) {
   }]);
   w.tasks.forEach(([label, phase, start, end, extra], i) => {
     const key = `task-${i}`;
-    const attempt = (agentId, from, to, fails) => {
+    const attempt = (agentId, from, to, fails, answer) => {
       const log = path.join(runDir, `agent-${agentId}.jsonl`);
       events.push([from, () => {
         line(journal, { type: 'started', agentId, key, label, phase, ts: now() });
@@ -159,10 +170,11 @@ for (const w of WORKFLOWS) {
       }]);
       events.push([to, () => {
         running.delete(log);
-        line(journal, { type: fails ? 'failed' : 'result', agentId, ts: now() });
+        if (fails) line(journal, { type: 'failed', agentId, error: 'Claude usage limit reached. Your limit resets at 5pm.', ts: now() });
+        else line(journal, { type: 'result', agentId, result: answer || 'Done. The changes are ready for you to look at.', ts: now() });
       }]);
     };
-    attempt(`${w.id}-${i}`, start, end, extra && extra.fails);
+    attempt(`${w.id}-${i}`, start, end, extra && extra.fails, extra && extra.answer);
     if (extra && extra.resumeAt) attempt(`${w.id}-${i}-resumed`, extra.resumeAt, extra.resumeEnd, false);
   });
 }
@@ -184,9 +196,10 @@ events.sort((a, b) => a[0] - b[0]);
 
 const NOTES = [
   [0, 'Three workflows and a background helper started. Watch the status bar (bottom right) and open the Claude Progress icon in the left bar.'],
-  [24, 'A task in "Fix sample tests" hit a problem: it now shows "Stopped with a problem".'],
+  [14, 'In "Update sample docs", a helper said it could not find docs/setup.md: that task shows red with its reason.'],
+  [24, 'A task in "Fix sample tests" hit the usage limit. Both now wait under "Needs your help" in the sidebar, with Resume and Dismiss buttons.'],
   [38, 'That workflow was resumed: the finished tasks are kept and only the failed one runs again.'],
-  [END, 'All done. Finished workflows stay visible for 2 hours. Remove them with: node simulate.js --clean'],
+  [END, 'All done. Try "Mark as checked" on a finished workflow and "Resume" or "Dismiss" on the one that needs help. Remove everything with: node simulate.js --clean'],
 ];
 
 console.log(`Simulating for: ${folder}`);

@@ -6,6 +6,14 @@ VS Code extensions and add-ons for Claude Code. See [Claude extensions](Claude%2
 
 [Watch the Workflow Progress demo](Claude%20extensions/workflow-progress/images/workflow-progress-demo.mp4) (44 seconds, no sound).
 
+## What you see
+
+The sidebar sorts your workflows into **Needs your help**, **Working now**, **Finished: check the results** and **Checked**, with buttons to **Resume**, **Dismiss** or **Mark as checked**. When a task can't be done, it turns red and shows why.
+
+[![The sidebar groups while workflows run and after they finish](Claude%20extensions/workflow-progress/images/sidebar-groups.png)](Claude%20extensions/workflow-progress/README.md#the-sidebar-groups)
+
+How the groups, buttons and colors work is explained in the [Workflow Progress README](Claude%20extensions/workflow-progress/README.md#the-sidebar-groups).
+
 ## Install Workflow Progress
 
 1. Get a copy of this repo: click **Code → Download ZIP** above and unzip it, or run `git clone https://github.com/CJames1261/claude-extension.git`.

@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.7.0
+* The sidebar sorts workflows into groups: **Needs your help**, **Working now**, **Finished: check the results** and **Checked**. A number on the sidebar icon shows how many are waiting on you.
+* Workflows that stopped, or that finished and you haven't checked, stay in the sidebar for up to 7 days (`keepDays`) instead of disappearing after 2 hours. The status bar still only shows recent ones.
+* New buttons: **Resume** copies a message to paste into Claude Code so it picks up where the workflow left off; **Dismiss** hides a workflow (with Undo); **Mark as checked** moves a finished workflow to Checked. Your clicks are saved in `~/.claude/workflow-progress-state.json`. A workflow that does anything new after you click shows again.
+* A task whose helper says it couldn't do the job (for example "I couldn't find docs/setup.md") or hands back an empty answer now shows as a problem in red instead of Done, with the helper's reason. Tasks that hit an error or the usage limit also show why they stopped. "I couldn't find any bugs" still counts as done.
+* "Done" now means the helper finished and handed back an answer. Whether the answer is right is still yours to check, which is what Mark as checked is for.
+
 ## 0.6.3
 * "Working on it" and "Still working" are always blue. The blue used to come from the theme's progress bar color, which some themes make grey, and "Still working" was grey on purpose. Only "Stopped before finishing" is grey now.
 * New `simulate.js`: plays three sample workflows and three background helpers in about a minute, so you can try the extension without running Claude. See the README.

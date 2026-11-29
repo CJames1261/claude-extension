@@ -3,7 +3,7 @@
   "displayName": "Workflow Progress",
   "description": "Shows what Claude Code is working on in this project, in plain words: one progress bar per job, the step it is on, and a progress panel.",
   "publisher": "local",
-  "version": "0.6.3",
+  "version": "0.7.0",
   "license": "MIT",
   "engines": {
     "vscode": "^1.80.0"
@@ -86,7 +86,13 @@
           "type": "number",
           "default": 120,
           "minimum": 0,
-          "description": "Hide a finished workflow after this many minutes without activity. Workflows that are still working always show. 0 keeps the most recent finished one visible."
+          "description": "How long a workflow stays in the status bar after it stops, and in the sidebar after you mark it as checked, in minutes. Workflows that are still working always show. 0 keeps only the most recent one in the status bar."
+        },
+        "workflowProgress.keepDays": {
+          "type": "number",
+          "default": 7,
+          "minimum": 0,
+          "description": "How many days a workflow that needs your help, or that you haven't marked as checked, stays in the sidebar. 0 keeps it until you dismiss it or mark it as checked."
         },
         "workflowProgress.claudeDirectory": {
           "type": "string",
