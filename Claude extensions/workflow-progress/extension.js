@@ -19,7 +19,7 @@ const fs = require('fs');
 const path = require('path');
 const os = require('os');
 
-let agItem, timer;
+let agItem, chatItem, timer;
 let panel = null;
 const wfItems = []; // one status bar item per visible workflow, created as needed
 let lastRuns = [];
@@ -28,8 +28,11 @@ let lastAgents = null;
 function activate(context) {
   agItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 97);
   agItem.command = { command: 'workflowProgress.showAgents', title: 'Open progress', arguments: ['helpers'] };
+  // Chats sit leftmost: they are what most people watch.
+  chatItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 99);
   context.subscriptions.push(
     agItem,
+    chatItem,
     { dispose: () => wfItems.splice(0).forEach((i) => i.dispose()) },
     { dispose: () => panel && panel.dispose() },
     vscode.commands.registerCommand('workflowProgress.refresh', refresh),
@@ -709,7 +712,359 @@ function statusRuns(runs) {
 }
 
 function waitingCount() {
-  return lastRuns.filter((r) => r.group === 'help' || r.group === 'finished').length;
+  return lastRuns.filter((r) => r.group === 'help' || r.group === 'finished').length + lastChats.filter((c) => c.kind === 'needsyou').length;
+}
+
+// ---------------------------------------------------------------- chats
+// Every Claude Code chat saves its steps to ~/.claude/projects/<project>/<chat id>.jsonl: your
+// messages, each tool Claude uses (with a timestamp), each tool's result, and the end of every reply
+// (stop_reason "end_turn"). From those the extension tells what Claude is doing now in plain words.
+// It only looks at the names of the tools, the files they touch and the short descriptions Claude
+// gives its commands, never at your messages or Claude's replies. Files are read incrementally.
+
+let lastChats = [];
+const chatCache = new Map(); // transcript -> { size, rest, chat }
+const prevChatKind = new Map(); // chat id -> { kind, key } at the last refresh, for the pop-ups
+let chatsPrimed = false;
+
+function projectDirs() {
+  const root = path.join(claudeDir(), 'projects');
+  const folders = workspaceFolderPaths();
+  const scoped = cfg().get('scope', 'workspace') !== 'all' && folders.length > 0;
+  return safeDir(root)
+    .filter((p) => !scoped || projectBelongsHere(root, p, folders))
+    .map((p) => path.join(root, p));
+}
+
+function startOfToday() {
+  const d = new Date();
+  d.setHours(0, 0, 0, 0);
+  return d.getTime();
+}
+
+function fileName(p) {
+  return p ? path.basename(String(p)) : 'a file';
+}
+
+function lowerFirst(s) {
+  const t = String(s || '').replace(/\s+/g, ' ').trim();
+  return trunc(t.charAt(0).toLowerCase() + t.slice(1), 70);
+}
+
+// [doing now, done, asks to] for a tool call, in plain words.
+function toolWords(name, input) {
+  const i = input || {};
+  const d = lowerFirst(i.description);
+  switch (name) {
+    case 'Edit':
+    case 'MultiEdit':
+      return [`Editing ${fileName(i.file_path)}`, `Edited ${fileName(i.file_path)}`, `edit ${fileName(i.file_path)}`];
+    case 'Write':
+      return [`Writing ${fileName(i.file_path)}`, `Wrote ${fileName(i.file_path)}`, `write ${fileName(i.file_path)}`];
+    case 'NotebookEdit':
+      return [`Editing ${fileName(i.notebook_path)}`, `Edited ${fileName(i.notebook_path)}`, `edit ${fileName(i.notebook_path)}`];
+    case 'Read':
+      return [`Reading ${fileName(i.file_path)}`, `Read ${fileName(i.file_path)}`, `read ${fileName(i.file_path)}`];
+    case 'Bash':
+    case 'PowerShell':
+      return d ? [`Running a command: ${d}`, `Ran a command: ${d}`, `run a command: ${d}`] : ['Running a command', 'Ran a command', 'run a command'];
+    case 'Glob':
+    case 'Grep':
+      return ['Searching the project', 'Searched the project', 'search the project'];
+    case 'WebSearch':
+      return ['Searching the web', 'Searched the web', 'search the web'];
+    case 'WebFetch':
+      return ['Reading a web page', 'Read a web page', 'read a web page'];
+    case 'Agent':
+    case 'Task':
+      return d ? [`Running a helper: ${d}`, `Started a helper: ${d}`, `start a helper: ${d}`] : ['Running a helper', 'Started a helper', 'start a helper'];
+    case 'Workflow':
+      return ['Running a workflow', 'Started a workflow', 'start a workflow'];
+    case 'AskUserQuestion':
+      return ['Asking you a question', 'Asked you a question', 'ask you a question'];
+    case 'ExitPlanMode':
+      return ['Showing you its plan', 'Showed you its plan', 'go ahead with its plan'];
+    case 'TodoWrite':
+      return ['Updating its to-do list', 'Updated its to-do list', 'update its to-do list'];
+    case 'Skill':
+      return [`Using the ${i.skill || ''} skill`, `Used the ${i.skill || ''} skill`, `use the ${i.skill || ''} skill`];
+    case 'TaskStop':
+      return ['Stopping a background task', 'Stopped a background task', 'stop a background task'];
+    case 'ToolSearch':
+      return ['Getting a tool ready', 'Got a tool ready', 'get a tool ready'];
+    default: {
+      const tool = String(name || 'a tool').startsWith('mcp__') ? name.split('__').slice(2).join(' ').replace(/[_-]+/g, ' ') : String(name || 'a tool');
+      return [`Using ${tool}`, `Used ${tool}`, `use ${tool}`];
+    }
+  }
+}
+
+// Tools that finish in about a second: if one hasn't, Claude is almost surely waiting for your OK.
+const QUICK_TOOLS = new Set(['Edit', 'MultiEdit', 'Write', 'NotebookEdit', 'Read', 'Glob', 'Grep']);
+// Tools that can take a long time on their own, so a pause means nothing.
+const LONG_TOOLS = new Set(['Agent', 'Task', 'Workflow']);
+const EDIT_TOOLS = new Set(['Edit', 'MultiEdit', 'Write', 'NotebookEdit']);
+const COMMAND_TOOLS = new Set(['Bash', 'PowerShell']);
+
+function newChat(file) {
+  return {
+    id: path.basename(file, '.jsonl'),
+    file,
+    title: '',
+    custom: '',
+    started: 0,
+    lastAt: 0,
+    talk: false,
+    last: '',
+    turnStart: 0,
+    endAt: 0,
+    pending: new Map(),
+    files: new Set(),
+    commands: 0,
+    steps: [],
+    bgAsked: new Map(), // tool call id -> what it runs, for calls Claude asked to run in the background
+    bg: new Map(), // tool call id -> { taskId, what, at, out }: background jobs still running
+  };
+}
+
+// Background jobs: Claude can start a command or a helper "in the background" and finish its reply
+// while it runs. The call's result then says so (toolUseResult.backgroundTaskId, or a helper's
+// status "async_launched"), and when the job ends Claude Code adds a <task-notification> with the
+// job's <task-id> and <tool-use-id>. Claude picks up again on its own once it gets that notice.
+function backgroundWhat(name, input) {
+  const d = lowerFirst(input && input.description);
+  if (name === 'Agent' || name === 'Task') return d ? `a helper (${d})` : 'a helper';
+  return d ? `a command (${d})` : 'a command';
+}
+
+function noteBackgroundResult(c, b, e, at) {
+  const what = c.bgAsked.get(b.tool_use_id);
+  if (!what) return;
+  c.bgAsked.delete(b.tool_use_id);
+  const r = e.toolUseResult && typeof e.toolUseResult === 'object' ? e.toolUseResult : {};
+  const text = typeof b.content === 'string' ? b.content : Array.isArray(b.content) ? b.content.map((x) => (x && x.text) || '').join(' ') : '';
+  if (!(r.backgroundTaskId || r.status === 'async_launched' || /running in (the )?background/i.test(text))) return;
+  const out = (text.match(/Output is being written to:\s*(\S+?\.output)/) || [])[1] || '';
+  const taskId = String(r.backgroundTaskId || r.agentId || (text.match(/with ID:\s*([\w-]+)/) || [])[1] || '');
+  c.bg.set(b.tool_use_id, { taskId, what, at, out });
+}
+
+const NOTIFY_IDS = /<(task-id|tool-use-id)>([^<\\]+)<\/\1>/g;
+function noteBackgroundEnd(c, line) {
+  if (!/<status>/.test(line)) return;
+  const ids = new Set();
+  for (const m of line.matchAll(NOTIFY_IDS)) ids.add(m[2]);
+  for (const [key, job] of c.bg) if (ids.has(key) || (job.taskId && ids.has(job.taskId))) c.bg.delete(key);
+}
+
+function feedChat(c, e) {
+  if (e.type === 'ai-title' && e.aiTitle) c.title = String(e.aiTitle);
+  if (e.type === 'custom-title' && e.customTitle) c.custom = String(e.customTitle);
+  if (e.isSidechain) return;
+  const at = Date.parse(e.timestamp || '') || 0;
+  if (at) {
+    if (!c.started) c.started = at;
+    if (at > c.lastAt) c.lastAt = at;
+  }
+  if (e.type === 'system' && e.subtype === 'api_error') c.last = 'retry';
+  const msg = e.message;
+  if (!msg || (e.type !== 'user' && e.type !== 'assistant')) return;
+  const content = msg.content;
+  if (e.type === 'user') {
+    if (Array.isArray(content) && content.some((b) => b && b.type === 'tool_result')) {
+      for (const b of content) {
+        if (!b || b.type !== 'tool_result') continue;
+        c.pending.delete(b.tool_use_id);
+        noteBackgroundResult(c, b, e, at);
+      }
+      c.last = 'working';
+      return;
+    }
+    if (e.isMeta) return;
+    const text = (typeof content === 'string' ? content : Array.isArray(content) ? content.filter((b) => b && b.type === 'text').map((b) => b.text).join(' ') : '').trim();
+    if (!text || text.startsWith('<command-') || text.startsWith('<local-command')) return;
+    c.talk = true;
+    c.pending.clear();
+    if (text.startsWith('[Request interrupted')) {
+      c.last = 'interrupted';
+      return;
+    }
+    c.last = 'working';
+    c.turnStart = at;
+    return;
+  }
+  c.talk = true;
+  if (Array.isArray(content)) {
+    for (const b of content) {
+      if (!b || b.type !== 'tool_use') continue;
+      c.pending.set(b.id, { name: b.name, input: b.input || {}, at });
+      const input = b.input || {};
+      if (EDIT_TOOLS.has(b.name)) c.files.add(String(input.file_path || input.notebook_path || ''));
+      if (COMMAND_TOOLS.has(b.name)) c.commands++;
+      if (input.run_in_background) c.bgAsked.set(b.id, backgroundWhat(b.name, input));
+      // Stopping a background job ends it; no notice follows.
+      if (b.name === 'TaskStop' && (input.task_id || input.shell_id)) {
+        const id = String(input.task_id || input.shell_id);
+        for (const [key, job] of c.bg) if (job.taskId === id) c.bg.delete(key);
+      }
+      c.steps.push({ at, text: toolWords(b.name, input)[1] + (input.run_in_background ? ' (in the background)' : '') });
+      if (c.steps.length > 40) c.steps.shift();
+    }
+  }
+  if (msg.stop_reason === 'end_turn' || msg.stop_reason === 'stop_sequence') {
+    c.last = 'end';
+    c.endAt = at;
+    c.pending.clear();
+  } else c.last = 'working';
+}
+
+// Reads what was added to a chat file since the last look. Big lines Claude Code writes for its own
+// use (request copies, file snapshots) are skipped without parsing.
+const CHAT_LINE = /"type"\s*:\s*"(user|assistant|system|ai-title|custom-title)"/;
+function readChat(file, size) {
+  let hit = chatCache.get(file);
+  if (!hit || size < hit.size) hit = { size: 0, rest: '', chat: newChat(file) };
+  if (size > hit.size) {
+    const fd = fs.openSync(file, 'r');
+    try {
+      let pos = hit.size;
+      const buf = Buffer.alloc(1 << 20);
+      while (pos < size) {
+        const n = fs.readSync(fd, buf, 0, Math.min(buf.length, size - pos), pos);
+        if (n <= 0) break;
+        pos += n;
+        const lines = (hit.rest + buf.toString('utf8', 0, n)).split('\n');
+        hit.rest = lines.pop();
+        for (const line of lines) {
+          // A background job's end notice can come in several kinds of lines; any of them counts.
+          if (hit.chat.bg.size && line.includes('task-notification')) noteBackgroundEnd(hit.chat, line);
+          if (!CHAT_LINE.test(line.length > 4000 ? line.slice(0, 2000) + line.slice(-2000) : line)) continue;
+          try {
+            feedChat(hit.chat, JSON.parse(line));
+          } catch {
+            // a line still being written, or not JSON
+          }
+        }
+      }
+      hit.size = pos;
+    } finally {
+      fs.closeSync(fd);
+    }
+    chatCache.set(file, hit);
+  }
+  return hit.chat;
+}
+
+// What a chat is doing right now: { kind, pill, now }.
+function chatState(c) {
+  const idle = Date.now() - c.lastAt;
+  const stallMs = cfg().get('stalledAfterMinutes', 30) * 60000;
+  // Jobs older than a day are surely gone (the computer restarted or Claude was closed without a notice).
+  for (const [key, job] of c.bg) if (Date.now() - job.at > 86400000) c.bg.delete(key);
+  if (c.last === 'end' && c.bg.size) {
+    const jobs = [...c.bg.values()];
+    const first = jobs[jobs.length - 1];
+    const now = jobs.length === 1 ? `Waiting for results to continue: ${first.what} is still running` : `Waiting for results to continue: ${jobs.length} jobs are still running`;
+    return { kind: 'background', pill: 'Waiting for results', now };
+  }
+  if (c.last === 'end') return { kind: 'yourturn', pill: 'Waiting for you', now: 'Finished its reply' };
+  if (c.last === 'interrupted') return { kind: 'yourturn', pill: 'Waiting for you', now: 'You stopped it' };
+  const p = [...c.pending.values()].pop();
+  if (p) {
+    const [doing, , asks] = toolWords(p.name, p.input);
+    if (p.name === 'AskUserQuestion') return { kind: 'needsyou', pill: 'Waiting for your answer', now: 'Claude asked you a question', key: `${c.id}:${p.at}` };
+    if (p.name === 'ExitPlanMode') return { kind: 'needsyou', pill: 'Waiting for your OK', now: 'Claude wants to go ahead with its plan', key: `${c.id}:${p.at}` };
+    if (QUICK_TOOLS.has(p.name) && idle > 10000) return { kind: 'needsyou', pill: 'Waiting for your OK', now: `Claude wants to ${asks}`, key: `${c.id}:${p.at}` };
+    if (idle > stallMs) return { kind: 'stuck', pill: 'Not responding', now: `${doing}, no updates for over ${cfg().get('stalledAfterMinutes', 30)} min` };
+    if (!QUICK_TOOLS.has(p.name) && !LONG_TOOLS.has(p.name) && idle > 30000) return { kind: 'quiet', pill: 'Still working', now: `${doing} (or waiting for your OK)` };
+    return { kind: 'working', pill: 'Working on it', now: doing };
+  }
+  if (idle > stallMs) return { kind: 'stuck', pill: 'Not responding', now: `No updates for over ${cfg().get('stalledAfterMinutes', 30)} min` };
+  return { kind: 'working', pill: 'Working on it', now: c.last === 'retry' ? 'Retrying after a connection problem' : 'Thinking' };
+}
+
+const CHAT_ORDER = { needsyou: 0, working: 1, quiet: 1, background: 1, stuck: 2, yourturn: 3 };
+
+// For a chat with background jobs: what they are and when each last wrote any output.
+function backgroundLines(c) {
+  return [...c.bg.values()].reverse().map((j) => {
+    const out = j.out ? mtime(j.out) : 0;
+    const heard = out > j.at + 1000 ? `last output ${ago(out)}` : 'no output yet';
+    return `${j.what.charAt(0).toUpperCase()}${j.what.slice(1)} · started ${clock(j.at)} · ${heard}`;
+  });
+}
+
+// Today's chats in this window's project, busiest first. Dismissed chats stay hidden until they do something new.
+function readChats() {
+  const st = readState();
+  const today = startOfToday();
+  const out = [];
+  const seen = new Set();
+  for (const dir of projectDirs()) {
+    for (const name of safeDir(dir)) {
+      if (!name.endsWith('.jsonl')) continue;
+      const file = path.join(dir, name);
+      seen.add(file);
+      let stat;
+      try {
+        stat = fs.statSync(file);
+      } catch {
+        continue;
+      }
+      if (stat.mtimeMs < today) continue;
+      let c;
+      try {
+        c = readChat(file, stat.size);
+      } catch {
+        continue;
+      }
+      if (!c.talk || c.lastAt < today) continue;
+      const view = { run: `chat:${c.id}`, id: c.id, mtime: c.lastAt, chat: c };
+      if (marked(st.dismissed, view)) continue;
+      Object.assign(view, chatState(c), {
+        label: c.custom || c.title || `Chat from ${clock(c.started)}`,
+        started: c.started,
+        files: [...c.files].filter(Boolean).length,
+        commands: c.commands,
+        steps: c.steps,
+        turnStart: c.turnStart,
+        endAt: c.endAt,
+        background: backgroundLines(c),
+      });
+      out.push(view);
+    }
+  }
+  for (const f of chatCache.keys()) if (!seen.has(f)) chatCache.delete(f);
+  out.sort((a, b) => CHAT_ORDER[a.kind] - CHAT_ORDER[b.kind] || b.mtime - a.mtime);
+  return out;
+}
+
+function chatTally(c) {
+  const bg = c.background && c.background.length && c.kind !== 'background' ? ` · ${c.background.length} running in the background` : '';
+  return `${plural(c.files, 'file')} changed · ${plural(c.commands, 'command')} run${bg} · started ${clock(c.started)}`;
+}
+
+// Pop-ups when a chat needs your OK, or finishes a reply it worked on for at least a minute.
+function notifyChats(chats) {
+  const on = cfg().get('notifyAboutChats', true);
+  for (const c of chats) {
+    const prev = prevChatKind.get(c.id);
+    // `waited`: the chat was waiting for background results at some point since it was last your turn.
+    const waited = c.kind !== 'yourturn' && ((prev && prev.waited) || c.kind === 'background');
+    prevChatKind.set(c.id, { kind: c.kind, key: c.key || '', waited });
+    if (!on || !chatsPrimed || !prev) continue;
+    const show = (text) =>
+      vscode.window.showInformationMessage(text, 'Show').then((pick) => {
+        if (pick === 'Show') openPanel(c.run);
+      });
+    const finished = c.kind === 'yourturn' && prev.kind !== 'yourturn' && c.now === 'Finished its reply';
+    if (c.kind === 'needsyou' && c.key !== prev.key) show(`Claude needs you in "${c.label}". ${c.now}.`);
+    else if (finished && prev.waited) show(`The results are in: Claude finished in "${c.label}" and is waiting for you.`);
+    else if (finished && c.turnStart && c.endAt - c.turnStart >= 60000) {
+      show(`Claude finished in "${c.label}" after ${duration(c.endAt - c.turnStart)} of work and is waiting for you.`);
+    }
+  }
+  chatsPrimed = true;
 }
 
 // ---------------------------------------------------------------- background helpers
@@ -1020,12 +1375,15 @@ function renderSeparate(runs) {
 // A vertical list of every workflow; picking one opens its progress.
 async function pickWorkflow() {
   refresh();
-  const items = lastRuns.map((r) => ({
-    label: `${KIND[kindOf(r)].icon} ${r.fullLabel}`,
-    description: `${bar(r.ok, r.total, 10)} ${pctOf(r.ok, r.total)}%`,
-    detail: `${statusLine(r)}${r.current ? ` · ${stepText(r, false)}` : ''} · ${doneText(r, 'task')}`,
-    target: r.run,
-  }));
+  const items = lastChats.map((c) => ({ label: `${CHAT_ICON[c.kind]} ${c.label}`, description: c.pill, detail: `${c.now} · ${chatTally(c)}`, target: c.run }));
+  items.push(
+    ...lastRuns.map((r) => ({
+      label: `${KIND[kindOf(r)].icon} ${r.fullLabel}`,
+      description: `${bar(r.ok, r.total, 10)} ${pctOf(r.ok, r.total)}%`,
+      detail: `${statusLine(r)}${r.current ? ` · ${stepText(r, false)}` : ''} · ${doneText(r, 'task')}`,
+      target: r.run,
+    })),
+  );
   if (lastAgents && !shouldHide(lastAgents)) {
     items.push({ label: `${KIND[kindOf(lastAgents)].icon} Background helpers`, description: `${bar(lastAgents.ok, lastAgents.total, 10)} ${lastAgents.ok}/${lastAgents.total}`, detail: statusLine(lastAgents), target: 'helpers' });
   }
@@ -1033,8 +1391,8 @@ async function pickWorkflow() {
     vscode.window.showInformationMessage('Nothing is running in this project right now.');
     return;
   }
-  if (items.length > 1) items.push({ label: '$(list-flat) Show everything', description: '', detail: 'All workflows and helpers on one page', target: 'all' });
-  const pick = await vscode.window.showQuickPick(items, { title: 'What Claude is working on', placeHolder: 'Pick a workflow to see its progress', matchOnDescription: false, matchOnDetail: true });
+  if (items.length > 1) items.push({ label: '$(list-flat) Show everything', description: '', detail: 'All chats, workflows and helpers on one page', target: 'all' });
+  const pick = await vscode.window.showQuickPick(items, { title: 'What Claude is working on', placeHolder: 'Pick a chat or workflow to see its progress', matchOnDescription: false, matchOnDetail: true });
   if (pick) openPanel(pick.target);
 }
 
@@ -1080,7 +1438,57 @@ function refresh() {
     agItem.tooltip = String(err && err.message ? err.message : err);
     agItem.show();
   }
+  try {
+    lastChats = readChats();
+    notifyChats(lastChats);
+    renderChats(lastChats);
+  } catch (err) {
+    lastChats = [];
+    chatItem.text = '$(warning) Chats: could not read';
+    chatItem.tooltip = String(err && err.message ? err.message : err);
+    chatItem.show();
+  }
   updateViews();
+}
+
+// The status bar item for chats: what Claude is doing now. A chat that finished shows for 10 more
+// minutes as "waiting for you", then leaves the status bar (it stays in the sidebar for the day).
+const CHAT_ICON = { working: '$(sync~spin)', quiet: '$(watch)', background: '$(loading~spin)', needsyou: '$(bell)', stuck: '$(clock)', yourturn: '$(comment-discussion)' };
+
+function renderChats(chats) {
+  const shown = chats.filter((c) => c.kind !== 'yourturn' || Date.now() - c.mtime < 10 * 60000);
+  if (shown.length === 0) {
+    chatItem.hide();
+    return;
+  }
+  const needs = shown.filter((c) => c.kind === 'needsyou');
+  const busy = shown.filter((c) => c.kind === 'working' || c.kind === 'quiet' || c.kind === 'background');
+  if (shown.length === 1) {
+    const c = shown[0];
+    const text =
+      c.kind === 'needsyou' ? `Claude needs you: ${c.now.replace(/^Claude /, '')}`
+      : c.kind === 'yourturn' ? 'Claude is waiting for you'
+      : c.kind === 'background' ? 'Claude: waiting for results to continue'
+      : `Claude: ${c.now}`;
+    chatItem.text = `${CHAT_ICON[c.kind]} ${trunc(text, 48)}`;
+    chatItem.command = { command: 'workflowProgress.showAgents', title: 'Open progress', arguments: [c.run] };
+  } else {
+    const parts = [];
+    if (needs.length) parts.push(`${needs.length} need${needs.length === 1 ? 's' : ''} you`);
+    const waiting = busy.filter((c) => c.kind === 'background').length;
+    if (busy.length > waiting) parts.push(`${busy.length - waiting} working`);
+    if (waiting) parts.push(`${waiting} waiting for results`);
+    const icon = needs.length ? CHAT_ICON.needsyou : busy.length ? CHAT_ICON.working : CHAT_ICON[shown[0].kind];
+    chatItem.text = `${icon} ${shown.length} chats${parts.length ? `: ${parts.join(', ')}` : ''}`;
+    chatItem.command = { command: 'workflowProgress.showAgents', title: 'Open progress', arguments: ['chats'] };
+  }
+  const t = new vscode.MarkdownString('', true);
+  t.appendMarkdown(`**Claude chats in this project**\n\n`);
+  for (const c of shown) t.appendMarkdown(`${CHAT_ICON[c.kind]} **${md(c.label)}**: ${md(c.pill)}\n\n${md(c.now)} · ${md(ago(c.mtime))}\n\n`);
+  t.appendMarkdown('Click to see what Claude has been doing.');
+  chatItem.tooltip = t;
+  chatItem.backgroundColor = needs.length ? new vscode.ThemeColor('statusBarItem.warningBackground') : undefined;
+  chatItem.show();
 }
 
 // ---------------------------------------------------------------- progress panel and sidebar
@@ -1093,6 +1501,10 @@ const GLOSSARY = [
   ['Still working', 'Claude is busy but has not written anything new for a minute or more. Long commands, such as installs or tests, often look like this.'],
   ['Not responding', 'A task has not changed for a long time. Claude may have been closed, or the usage limit was reached.'],
   ['Done', 'The task\'s helper finished and handed back its answer. Whether the answer is right is still yours to check.'],
+  ['Chats today', 'Your Claude Code chats in this project from today, with what Claude is doing right now. Dismiss hides one from the list without closing it.'],
+  ['Waiting for your OK', 'Claude wants to do something, like edit a file, and is waiting for you to allow it in the Claude Code chat. Edits take about a second, so if one hasn\'t happened after 10 seconds, Claude is almost surely waiting for you.'],
+  ['Waiting for results', 'Claude finished its reply but isn\'t done: something it started, like a long command, is still running in the background. When it finishes, Claude continues on its own.'],
+  ['Waiting for you', 'Claude finished its reply. It\'s your turn: read what it did, then answer or give it the next job.'],
   ['Needs your help', 'Workflows that stopped before they were done. Resume copies a message for you to paste into Claude Code, and Claude picks up where it left off, keeping the finished tasks. Dismiss hides one you no longer need.'],
   ['Finished: check the results', 'Claude says these are done. Look at what changed, then click Mark as checked. Until you do, they stay here (for up to 7 days).'],
   ['Stopped with a problem', 'A task could not be done: it hit an error or the usage limit, or its helper said it could not do it. The reason is shown next to the task. ' + RESUME_TIP],
@@ -1168,9 +1580,12 @@ function helpersVisible() {
 // Keeps the selection pointing at something that still exists.
 function currentSelection() {
   if (selected === 'all') return 'all';
+  if (selected === 'chats' && lastChats.length) return 'chats';
   if (selected === 'helpers' && helpersVisible()) return 'helpers';
-  if (selected && lastRuns.some((r) => r.run === selected)) return selected;
+  if (selected && (lastRuns.some((r) => r.run === selected) || lastChats.some((c) => c.run === selected))) return selected;
+  if (lastChats.length && lastChats[0].kind !== 'yourturn') return lastChats[0].run;
   if (lastRuns.length) return lastRuns[0].run;
+  if (lastChats.length) return lastChats[0].run;
   return helpersVisible() ? 'helpers' : 'all';
 }
 
@@ -1212,9 +1627,55 @@ function helpersRow(isSel) {
   return rowCard('helpers', 'Background helpers', kindOf(r), r.ok, r.total, `${r.ok}/${r.total}`, '', `${doneText(r, 'helper')} · ${ago(r.mtime)}`, isSel);
 }
 
-const EMPTY = '<p class="empty">Nothing is running in this project right now. Progress shows up here as soon as Claude starts a workflow or a background helper.</p>';
+const EMPTY = '<p class="empty">Nothing from Claude in this project today. Your chats show up here as soon as you start talking to Claude Code in this folder, and so do workflows and background helpers.</p>';
+
+// A chat in the sidebar: what Claude is doing now, with a busy bar while it works.
+const SPINNING = new Set(['working', 'quiet', 'background']);
+const SPIN = '<span class="spin" aria-hidden="true"></span>';
+
+function chatRow(c, isSel) {
+  const busy = SPINNING.has(c.kind) ? '<span class="bar sm busy"><span class="fill" style="width:100%"></span></span>' : '';
+  // Waiting for background results: a spinner with plain words, and what is still running.
+  const now =
+    c.kind === 'background'
+      ? `<span class="rl now">${SPIN}Waiting for results to continue</span>${c.background.map((l) => `<span class="rl bgjob">${html(l)}</span>`).join('')}`
+      : `<span class="rl now">${SPINNING.has(c.kind) ? SPIN : ''}${html(c.now)}</span>`;
+  return `<div class="rowbox"><button class="row k-${c.kind}${isSel ? ' sel' : ''}" data-target="${html(c.run)}" title="See what Claude has been doing in ${html(c.label)}">
+  <span class="rtop"><span class="dot"></span><span class="rn">${html(c.label)}</span><span class="pill">${html(c.pill)}</span></span>
+  ${busy}${now}<span class="rl muted">${html(chatTally(c))} · ${html(ago(c.mtime))}</span>
+</button><div class="acts">${actButton('dismiss', c.run, 'Dismiss', false, 'Hide this chat from the list. It does not close the chat in Claude.')}</div></div>`;
+}
+
+const CHAT_HELP = {
+  background: 'Claude finished its reply but is not done yet: it started something that keeps running, like a long command, and is waiting for its results. When it finishes, Claude continues on its own. You can keep chatting in the meantime.',
+  needsyou: 'Claude is waiting for you in the Claude Code chat: approve or answer it there and it carries on.',
+  quiet: 'This step has been running for a while. Long commands, like installs or training a model, often take this long. If Claude asked for your OK in the chat, it waits until you answer.',
+  stuck: 'Nothing has happened in this chat for a long time. Claude may have been closed, or hit its usage limit.',
+};
+
+// The full view of a chat: what it's doing now and a timeline of its latest steps.
+function chatCard(c) {
+  const steps = c.steps
+    .slice(-15)
+    .reverse()
+    .map((s) => `<li><span class="tt">${html(s.at ? new Date(s.at).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }) : '')}</span><span>${html(s.text)}</span></li>`)
+    .join('');
+  const busy = SPINNING.has(c.kind) ? '<div class="bar busy"><div class="fill" style="width:100%"></div></div>' : '';
+  const jobs = c.background.length ? `<ul class="bglist">${c.background.map((l) => `<li>${SPIN}${html(l)}</li>`).join('')}</ul>` : '';
+  return `<section class="card k-${c.kind}" id="${html(c.run)}">
+  <div class="top"><h2>${html(c.label)}</h2><span class="pill">${html(c.pill)}</span></div>
+  <p class="desc">A chat with Claude Code</p>
+  ${busy}<p class="nowbig">${SPINNING.has(c.kind) ? SPIN : ''}${c.kind === 'background' ? 'Waiting for results to continue' : `Now: ${html(c.now)}`}</p>
+  ${jobs ? `<p class="meta bgh">Still running in the background:</p>${jobs}` : ''}
+  <p class="meta">${html(chatTally(c))} · last update ${html(ago(c.mtime))}</p>
+  ${CHAT_HELP[c.kind] ? `<p class="note${c.kind === 'needsyou' ? '' : ' soft'}">${html(CHAT_HELP[c.kind])}</p>` : ''}
+  <div class="acts">${actButton('dismiss', c.run, 'Dismiss', false, 'Hide this chat from the list. It does not close the chat in Claude.')}</div>
+  ${steps ? `<h3 class="tlh">Latest steps</h3><ol class="timeline">${steps}</ol>` : '<p class="meta">No steps yet: Claude is reading your message.</p>'}
+</section>`;
+}
 
 const GROUPS = [
+  ['chats', 'Chats today', ''],
   ['help', 'Needs your help', 'These stopped before they were done. Resume picks up where they left off and keeps the finished tasks.'],
   ['running', 'Working now', ''],
   ['finished', 'Finished: check the results', 'Claude says these are done. Look at what changed, then mark them as checked.'],
@@ -1223,7 +1684,8 @@ const GROUPS = [
 
 // Workflows sorted into groups, with the background helpers in the group that fits them.
 function board(sel) {
-  const by = { help: [], running: [], finished: [], checked: [] };
+  const by = { chats: [], help: [], running: [], finished: [], checked: [] };
+  for (const c of lastChats) by.chats.push(chatRow(c, c.run === sel));
   for (const r of lastRuns) by[r.group].push(runRow(r, r.run === sel));
   if (helpersVisible()) {
     const k = kindOf(lastAgents);
@@ -1241,17 +1703,20 @@ function board(sel) {
 function sidebarBody() {
   const sel = panel ? currentSelection() : null;
   const groups = board(sel);
-  const all = lastRuns.length + (helpersVisible() ? 1 : 0) > 1 ? ' <button class="link" data-target="all">Show everything</button>' : '';
-  return groups ? `${groups}<p class="hint">Click a workflow to see its full progress.${all}</p>` : EMPTY;
+  const all = lastChats.length + lastRuns.length + (helpersVisible() ? 1 : 0) > 1 ? ' <button class="link" data-target="all">Show everything</button>' : '';
+  return groups ? `${groups}<p class="hint">Click one to see its full progress.${all}</p>` : EMPTY;
 }
 
 function panelBody() {
   const sel = currentSelection();
-  const count = lastRuns.length + (helpersVisible() ? 1 : 0);
+  const count = lastChats.length + lastRuns.length + (helpersVisible() ? 1 : 0);
+  const chat = lastChats.find((c) => c.run === sel);
   let detail;
   if (count === 0) detail = EMPTY;
-  else if (sel === 'all') detail = lastRuns.map(runCard).join('') + (helpersVisible() ? helpersCard(lastAgents) : '');
+  else if (sel === 'all') detail = lastChats.map(chatCard).join('') + lastRuns.map(runCard).join('') + (helpersVisible() ? helpersCard(lastAgents) : '');
+  else if (sel === 'chats') detail = lastChats.map(chatCard).join('');
   else if (sel === 'helpers') detail = helpersCard(lastAgents);
+  else if (chat) detail = chatCard(chat);
   else detail = runCard(lastRuns.find((r) => r.run === sel));
   let picker = '';
   // The list of workflows appears here only when the sidebar is not already showing it.
@@ -1306,6 +1771,22 @@ details { margin-top: 10px; } summary { cursor: pointer; color: var(--vscode-tex
 .rl { display: block; font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } .rl.muted { color: var(--muted); }
 .hint { color: var(--muted); font-size: 12px; margin: 10px 2px 0; }
 .pick { margin-bottom: 16px; } .ph { display: flex; justify-content: space-between; align-items: center; color: var(--muted); font-size: 12px; margin-bottom: 8px; }
+.k-needsyou .pill, .k-stuck .pill { background: var(--warn); color: #1e1e1e; } .k-yourturn .pill { background: var(--ok); } .k-quiet .pill { background: var(--run); }
+.row.k-needsyou .dot { background: var(--warn); } .row.k-yourturn .dot { background: var(--ok); } .row.k-quiet .dot { background: var(--run); }
+.row.k-needsyou { border-color: var(--warn); }
+.k-working .busy .fill, .k-quiet .busy .fill, .k-background .busy .fill { background-color: var(--run); } .k-quiet .busy .fill, .k-background .busy .fill { opacity: .55; }
+.k-background .pill { background: var(--run); } .row.k-background .dot { background: var(--run); animation: pulse 1.4s ease-in-out infinite; }
+.spin { display: inline-block; width: 11px; height: 11px; margin-right: 7px; vertical-align: -1px; border: 2px solid var(--track); border-top-color: var(--run); border-radius: 50%; animation: spin .9s linear infinite; box-sizing: border-box; }
+.nowbig .spin { width: 13px; height: 13px; } @keyframes spin { to { transform: rotate(360deg); } }
+.rl.bgjob { color: var(--muted); font-size: 12px; white-space: normal; padding-left: 18px; } ul.bglist { list-style: none; padding: 0; margin: 2px 0 8px; } ul.bglist li { padding: 2px 0; } .meta.bgh { margin: 6px 0 0; }
+.k-background .busy .fill { background-image: linear-gradient(45deg, rgba(255,255,255,.22) 25%, transparent 25%, transparent 50%, rgba(255,255,255,.22) 50%, rgba(255,255,255,.22) 75%, transparent 75%); background-size: 22px 22px; animation: stripes 3s linear infinite; }
+.bar.busy { height: 6px; margin: 10px 0 6px; } .bar.sm.busy { height: 4px; margin: 7px 0 5px; }
+.rl.now { font-weight: 600; } .nowbig { font-size: 14px; font-weight: 600; margin: 8px 0 4px; }
+.note.soft { background: var(--vscode-textBlockQuote-background, rgba(128,128,128,.12)); }
+.tlh { font-size: 12px; font-weight: 700; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); margin: 14px 0 4px; }
+ol.timeline { list-style: none; padding: 0; margin: 0; } ol.timeline li { display: flex; gap: 12px; padding: 3px 0; border-left: 2px solid var(--track); padding-left: 10px; }
+ol.timeline li:first-child { border-left-color: var(--run); } .tt { color: var(--muted); font-size: 12px; min-width: 64px; }
+.g-chats .gh { color: var(--vscode-foreground); }
 .grp { margin-bottom: 14px; } .gh { font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); margin: 4px 2px 4px; }
 .gc { display: inline-block; min-width: 16px; padding: 0 5px; border-radius: 8px; background: var(--track); color: var(--vscode-foreground); text-align: center; font-size: 10px; margin-left: 4px; }
 .g-help .gh { color: var(--bad); } .g-finished .gh { color: var(--ok); } .g-running .gh { color: var(--run); }
@@ -1315,7 +1796,7 @@ details { margin-top: 10px; } summary { cursor: pointer; color: var(--vscode-tex
 .act.primary { background: var(--vscode-button-background, #0078d4); color: var(--vscode-button-foreground, #fff); border-color: transparent; }
 .act:hover { filter: brightness(1.1); } .act:focus-visible { outline: 2px solid var(--sel); outline-offset: 1px; }
 .link { background: none; border: none; padding: 0; font: inherit; color: var(--vscode-textLink-foreground); cursor: pointer; }
-@media (prefers-reduced-motion: reduce) { .k-working .fill, .dot { animation: none !important; } .fill { transition: none; } }
+@media (prefers-reduced-motion: reduce) { .k-working .fill, .dot, .busy .fill { animation: none !important; } .spin { animation-duration: 3s; } .fill { transition: none; } }
 `;
 
 // Shared page shell: the extension sends new HTML every few seconds and the page swaps it in,
@@ -1367,8 +1848,8 @@ function updateViews() {
 
 // The buttons on a workflow: Resume, Dismiss, Mark as checked and Undo.
 async function doAct(act, run) {
-  const r = lastRuns.find((x) => x.run === run);
-  const name = r ? r.label : 'this workflow';
+  const r = lastRuns.find((x) => x.run === run) || lastChats.find((x) => x.run === run);
+  const name = r ? r.label : String(run).startsWith('chat:') ? 'this chat' : 'this workflow';
   if (act === 'resume') {
     const prompt = `Resume my workflow "${name}" (run ${run}). Keep the tasks that already finished.`;
     await vscode.env.clipboard.writeText(prompt);
@@ -1418,7 +1899,7 @@ function openPanel(target) {
   updateViews();
 }
 
-// The "Workflows" view in the Claude Progress sidebar: workflows stacked top to bottom.
+// The "Activity" view in the Claude Progress sidebar: chats and workflows, sorted into groups.
 const sidebarProvider = {
   resolveWebviewView(view) {
     sidebarView = view;

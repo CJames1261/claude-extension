@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Workflow Progress simulator: plays three sample Claude Code workflows and three background helpers
+// Workflow Progress simulator: plays a sample chat, three sample Claude Code workflows and three background helpers
 // in about a minute, so you can watch the extension work without running Claude or using tokens.
 //
 // It writes the same kind of files Claude Code writes, under
@@ -28,6 +28,7 @@ const SESSION = 'workflow-progress-sim';
 const expectedFile = path.join(claude, 'workflow-expected.json');
 const stateFile = path.join(claude, 'workflow-progress-state.json');
 const RUNS = ['wf_sim_review', 'wf_sim_tests', 'wf_sim_docs'];
+const CHAT_ID = `${SESSION}-chat`;
 
 // ---------------------------------------------------------------- the sample jobs (times in seconds)
 const WORKFLOWS = [
@@ -59,12 +60,27 @@ const WORKFLOWS = [
     tasks: [['draft:README.md', 'Draft', 2, 10], ['draft:docs/setup.md', 'Draft', 2, 14, { answer: "I couldn't find docs/setup.md in this project, so I didn't change it. Create the file or tell me where the setup guide lives." }], ['proofread:README.md', 'Proofread', 14, 24]],
   },
 ];
+// A sample chat: [start second, result second, tool, input]. The edit at 17s waits 15 seconds for its
+// result, the way an edit looks while Claude waits for your OK. At 34s Claude starts the tests in the
+// background and ends its reply at 37s, so the chat waits for results until the tests finish at 54s;
+// then Claude picks up again on its own and finishes at 62s.
+const CHAT_TITLE = 'Sample chat: add a sign-up page';
+const CHAT = [
+  [1, 2, 'Read', { file_path: 'src/App.tsx' }],
+  [3, 4, 'Write', { file_path: 'src/pages/SignUp.tsx' }],
+  [6, 15, 'Bash', { description: 'Install the form library' }],
+  [17, 32, 'Edit', { file_path: 'src/App.tsx' }],
+  [34, 35, 'Bash', { description: 'Run the tests', run_in_background: true }],
+  [57, 58, 'Edit', { file_path: 'README.md' }],
+];
+const CHAT_BG = { at: 35, reply: 37, done: 54, task: 'simtests' }; // the background tests
+const CHAT_END = 62;
 const HELPERS = [
   ['Look up the VS Code webview API', 0, 18],
   ['Check which package versions are installed', 8, 30],
   ['Find where login errors are handled', 20, 45],
 ];
-const END = 58;
+const END = 64;
 
 // ---------------------------------------------------------------- where to write
 function sanitize(p) {
@@ -106,7 +122,7 @@ function clean(quiet) {
     // nothing to clean
   }
   for (const p of dirs) {
-    for (const f of [path.join(projects, p, SESSION), path.join(projects, p, `${SESSION}.jsonl`)]) {
+    for (const f of [path.join(projects, p, SESSION), path.join(projects, p, `${SESSION}.jsonl`), path.join(projects, p, `${CHAT_ID}.jsonl`)]) {
       if (fs.existsSync(f)) {
         fs.rmSync(f, { recursive: true, force: true });
         removed++;
@@ -121,7 +137,7 @@ function clean(quiet) {
   try {
     const st = JSON.parse(fs.readFileSync(stateFile, 'utf8').replace(/^﻿/, ''));
     let changed = false;
-    for (const m of [st.checked || {}, st.dismissed || {}]) for (const r of RUNS) if (r in m) changed = delete m[r];
+    for (const m of [st.checked || {}, st.dismissed || {}]) for (const r of [...RUNS, `chat:${CHAT_ID}`]) if (r in m) changed = delete m[r];
     if (changed) fs.writeFileSync(stateFile, JSON.stringify(st, null, 2) + '\n');
   } catch {
     // no saved clicks
@@ -192,13 +208,48 @@ HELPERS.forEach(([description, start, end], i) => {
     line(parent, { type: 'queue-operation', operation: 'enqueue', timestamp: now(), content: `<task-notification>\n<task-id>${id}</task-id>\n<tool-use-id>toolu_sim_${i}</tool-use-id>\n<status>completed</status>\n<summary>Agent "${description}" finished</summary>\n</task-notification>` });
   }]);
 });
+// The sample chat, written the way Claude Code saves a chat. Your message is a placeholder; the
+// extension never shows messages, only what Claude does.
+const chatFile = path.join(dir, `${CHAT_ID}.jsonl`);
+const chatLine = (obj) => line(chatFile, { ...obj, sessionId: CHAT_ID, cwd: folder, timestamp: now() });
+events.push([0, () => {
+  chatLine({ type: 'user', message: { role: 'user', content: '(sample message)' } });
+  line(chatFile, { type: 'ai-title', aiTitle: CHAT_TITLE, sessionId: CHAT_ID });
+}]);
+const bgOut = path.join(sessionDir, `${CHAT_BG.task}.output`);
+CHAT.forEach(([start, end, name, input], i) => {
+  const id = `toolu_simchat_${i}`;
+  events.push([start, () => chatLine({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'tool_use', id, name, input }], stop_reason: 'tool_use' } })]);
+  if (input.run_in_background) {
+    // How Claude Code answers a command started in the background, and later says it ended.
+    events.push([end, () => {
+      fs.writeFileSync(bgOut, 'running tests...\n');
+      running.add(bgOut);
+      chatLine({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, content: `Command running in background with ID: ${CHAT_BG.task}. Output is being written to: ${bgOut}` }] }, toolUseResult: { backgroundTaskId: CHAT_BG.task } });
+    }]);
+    events.push([CHAT_BG.reply, () => chatLine({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text: '(sample reply)' }], stop_reason: 'end_turn' } })]);
+    events.push([CHAT_BG.done, () => {
+      running.delete(bgOut);
+      const note = `<task-notification>\n<task-id>${CHAT_BG.task}</task-id>\n<tool-use-id>${id}</tool-use-id>\n<status>completed</status>\n<summary>Background command "Run the tests" completed (exit code 0)</summary>\n</task-notification>`;
+      chatLine({ type: 'queue-operation', operation: 'enqueue', content: note });
+      chatLine({ type: 'user', message: { role: 'user', content: note } });
+    }]);
+  } else {
+    events.push([end, () => chatLine({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, content: 'ok' }] } })]);
+  }
+});
+events.push([CHAT_END, () => chatLine({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text: '(sample reply)' }], stop_reason: 'end_turn' } })]);
 events.sort((a, b) => a[0] - b[0]);
 
 const NOTES = [
-  [0, 'Three workflows and a background helper started. Watch the status bar (bottom right) and open the Claude Progress icon in the left bar.'],
+  [0, 'A sample chat, three workflows and a background helper started. Watch the status bar (bottom right) and open the Claude Progress icon in the left bar.'],
+  [27, 'The sample chat is "Waiting for your OK": its edit has not happened for 10 seconds, the way it looks when Claude asks permission.'],
   [14, 'In "Update sample docs", a helper said it could not find docs/setup.md: that task shows red with its reason.'],
   [24, 'A task in "Fix sample tests" hit the usage limit. Both now wait under "Needs your help" in the sidebar, with Resume and Dismiss buttons.'],
   [38, 'That workflow was resumed: the finished tasks are kept and only the failed one runs again.'],
+  [37, 'The sample chat ended its reply while its tests run in the background: it says "Waiting for results" with a spinner, not "Waiting for you".'],
+  [54, 'The background tests finished, so Claude picks up the sample chat again on its own.'],
+  [CHAT_END, 'The sample chat finished: it now says "Waiting for you", with a "The results are in" pop-up.'],
   [END, 'All done. Try "Mark as checked" on a finished workflow and "Resume" or "Dismiss" on the one that needs help. Remove everything with: node simulate.js --clean'],
 ];
 

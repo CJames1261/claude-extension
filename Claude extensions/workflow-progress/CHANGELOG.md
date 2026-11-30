@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.8.0
+* **Chats:** every Claude Code chat in the project today now shows in the sidebar under "Chats today" and in the status bar, with or without workflows or ultracode. Each one shows what Claude is doing now in plain words ("Editing App.tsx", "Running a command: run the tests"), its status, how many files it changed and commands it ran, and a timeline of its latest steps when you click it. Dismiss hides a chat without closing it.
+* **Waiting for your OK:** when Claude wants to edit a file and nothing has happened for 10 seconds, the chat turns amber and says so, since Claude is almost surely waiting for you to allow it. A question or a plan waiting for you shows the same way. Commands running over 30 seconds say "or waiting for your OK", since a long command and a permission prompt look the same.
+* **Waiting for results:** when Claude ends its reply while something it started keeps running in the background (a long command, a training run, a recording), the chat shows a spinner and "Waiting for results to continue" instead of "Waiting for you", with what is still running and when it last wrote output. It switches back once the job ends and Claude has finished.
+* **Pop-ups** when a chat needs your OK, when background results are in and Claude has finished, and when Claude finishes a reply it worked on for at least a minute (`notifyAboutChats`).
+* The sidebar icon's number also counts chats waiting for your OK. The sidebar section is now called "Activity".
+* The simulator plays a sample chat too.
+
 ## 0.7.0
 * The sidebar sorts workflows into groups: **Needs your help**, **Working now**, **Finished: check the results** and **Checked**. A number on the sidebar icon shows how many are waiting on you.
 * Workflows that stopped, or that finished and you haven't checked, stay in the sidebar for up to 7 days (`keepDays`) instead of disappearing after 2 hours. The status bar still only shows recent ones.

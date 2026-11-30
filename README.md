@@ -8,11 +8,15 @@ VS Code extensions and add-ons for Claude Code. See [Claude extensions](Claude%2
 
 ## What you see
 
-The sidebar sorts your workflows into **Needs your help**, **Working now**, **Finished: check the results** and **Checked**, with buttons to **Resume**, **Dismiss** or **Mark as checked**. When a task can't be done, it turns red and shows why.
+**Every chat:** each Claude Code chat in your project shows what Claude is doing right now ("Editing App.tsx", "Running a command: run the tests"), tells you when Claude is **waiting for your OK**, and pops up when it finishes. No workflows or ultracode needed.
 
-[![The sidebar groups while workflows run and after they finish](Claude%20extensions/workflow-progress/images/sidebar-groups.png)](Claude%20extensions/workflow-progress/README.md#the-sidebar-groups)
+[![A chat while Claude works, and its timeline of steps](Claude%20extensions/workflow-progress/images/chat-activity.png)](Claude%20extensions/workflow-progress/README.md#chats)
 
-How the groups, buttons and colors work is explained in the [Workflow Progress README](Claude%20extensions/workflow-progress/README.md#the-sidebar-groups).
+**Bigger jobs:** the sidebar sorts workflows into **Needs your help**, **Working now**, **Finished: check the results** and **Checked**, with buttons to **Resume**, **Dismiss** or **Mark as checked**. When a task can't be done, it turns red and shows why.
+
+[![The sidebar groups while Claude works and after the workflows finish](Claude%20extensions/workflow-progress/images/sidebar-groups.png)](Claude%20extensions/workflow-progress/README.md#the-sidebar-groups)
+
+How chats, groups, buttons and colors work is explained in the [Workflow Progress README](Claude%20extensions/workflow-progress/README.md#chats).
 
 ## Install Workflow Progress
 

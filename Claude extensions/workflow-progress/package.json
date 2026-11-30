@@ -1,9 +1,9 @@
 {
   "name": "workflow-progress",
   "displayName": "Workflow Progress",
-  "description": "Shows what Claude Code is working on in this project, in plain words: one progress bar per job, the step it is on, and a progress panel.",
+  "description": "Shows what Claude Code is doing in this project, in plain words: what each chat is doing now, when Claude needs your OK, and progress bars for workflows.",
   "publisher": "local",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "license": "MIT",
   "engines": {
     "vscode": "^1.80.0"
@@ -94,6 +94,11 @@
           "minimum": 0,
           "description": "How many days a workflow that needs your help, or that you haven't marked as checked, stays in the sidebar. 0 keeps it until you dismiss it or mark it as checked."
         },
+        "workflowProgress.notifyAboutChats": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show a pop-up when a Claude chat in this project needs your OK or an answer, when background results are in and Claude has finished, and when it finishes a reply it worked on for at least a minute."
+        },
         "workflowProgress.claudeDirectory": {
           "type": "string",
           "default": "",
@@ -133,7 +138,7 @@
         {
           "type": "webview",
           "id": "workflowProgress.sidebar",
-          "name": "Workflows"
+          "name": "Activity"
         }
       ]
     }
